@@ -509,6 +509,18 @@ export default function Reports() {
         actionTaken: '',
         summary: '',
       },
+      // Attendance adjustment after intervention
+      issues: null,
+      issuesLoading: true,
+      issuesError: '',
+      issueTotals: null,
+      remarkSuggestions: [],
+      remark: 'Passed after intervention',
+      proofNote: '',
+      selectedIssueEventIds: [],
+      adjusting: false,
+      adjustResult: null,
+      adjustError: '',
     });
     try {
       const data = await api.getStudentInterventions(student.id);
@@ -516,6 +528,83 @@ export default function Reports() {
     } catch (e) {
       setInterventionModal((m) => (m && m.student.id === student.id ? { ...m, loading: false, error: e.message } : m));
     }
+    // Load current absence/lates occurrences for attendance adjustment.
+    try {
+      const issues = await api.getStudentAttendanceIssues(student.id);
+      setInterventionModal((m) => (m && m.student.id === student.id ? {
+        ...m,
+        issues: issues.issues || [],
+        issueTotals: issues.totals || null,
+        remarkSuggestions: issues.remarkSuggestions || [],
+        remark: issues.defaultRemark || m.remark,
+        selectedIssueEventIds: (issues.issues || []).map((i) => i.eventId),
+        issuesLoading: false,
+        issuesError: '',
+      } : m));
+    } catch (e) {
+      setInterventionModal((m) => (m && m.student.id === student.id ? { ...m, issuesLoading: false, issuesError: e.message } : m));
+    }
+  }
+
+  async function reloadAttendanceIssues(studentId) {
+    const issues = await api.getStudentAttendanceIssues(studentId);
+    setInterventionModal((m) => (m && m.student.id === studentId ? {
+      ...m,
+      issues: issues.issues || [],
+      issueTotals: issues.totals || null,
+      remarkSuggestions: issues.remarkSuggestions || m.remarkSuggestions,
+      selectedIssueEventIds: (issues.issues || []).map((i) => i.eventId),
+    } : m));
+    return issues;
+  }
+
+  async function applyAttendanceAdjustment(mode) {
+    if (!interventionModal) return;
+    const studentId = interventionModal.student.id;
+    const selected = interventionModal.selectedIssueEventIds || [];
+    if (mode === 'selected' && !selected.length) {
+      setInterventionModal((m) => (m ? { ...m, adjustError: 'Select at least one absence or late to convert.' } : m));
+      return;
+    }
+    setInterventionModal((m) => (m ? { ...m, adjusting: true, adjustError: '', adjustResult: null } : m));
+    try {
+      const body = {
+        remark: interventionModal.remark,
+        note: interventionModal.proofNote?.trim() ? interventionModal.proofNote.trim() : null,
+        kinds: ['absent', 'late'],
+      };
+      if (mode === 'all') body.all = true;
+      else body.eventIds = selected;
+      const result = await api.adjustStudentAttendance(studentId, body);
+      await reloadAttendanceIssues(studentId);
+      // Refresh the flagged list so reduced counts re-flag students correctly.
+      const refreshed = await api.getInterventionFlags({ search, course }).catch(() => null);
+      if (refreshed) setInterventionData(refreshed);
+      setInterventionModal((m) => (m ? {
+        ...m,
+        adjusting: false,
+        adjustResult: result,
+        proofNote: '',
+      } : m));
+    } catch (err) {
+      setInterventionModal((m) => (m ? { ...m, adjusting: false, adjustError: err.message } : m));
+    }
+  }
+
+  function toggleIssueSelection(eventId) {
+    setInterventionModal((m) => {
+      if (!m) return m;
+      const cur = new Set(m.selectedIssueEventIds || []);
+      if (cur.has(eventId)) cur.delete(eventId); else cur.add(eventId);
+      return { ...m, selectedIssueEventIds: [...cur] };
+    });
+  }
+
+  function setAllIssuesSelected(selected) {
+    setInterventionModal((m) => (m ? {
+      ...m,
+      selectedIssueEventIds: selected ? (m.issues || []).map((i) => i.eventId) : [],
+    } : m));
   }
 
   async function generateInterventionDraft(mode = 'all') {
@@ -1583,6 +1672,153 @@ export default function Reports() {
               <div className="muted small" style={{ marginTop: '0.5rem' }}>
                 Absences: {interventionModal.student.absent} (streak {interventionModal.student.streak || 0}) · Lates: {interventionModal.student.late} (streak {interventionModal.student.lateStreak || 0}) · Rate: {interventionModal.student.rate}% · Risk: {interventionModal.student.risk}%
               </div>
+            </section>
+
+            <section className="event-form-section">
+              <div className="event-form-section-head">
+                <h4>Adjust absences &amp; lates after intervention</h4>
+                <p className="muted small">
+                  If the student complied with absences by submitting activities, or the intervention worked, convert
+                  absences/lates into <strong>present</strong>. The number of absences and lates goes down, and the change is kept as a special remark.
+                </p>
+              </div>
+
+              {(() => {
+                const totals = interventionModal.issueTotals || {
+                  absent: interventionModal.student.absent || 0,
+                  late: interventionModal.student.late || 0,
+                  streak: interventionModal.student.streak || 0,
+                  lateStreak: interventionModal.student.lateStreak || 0,
+                };
+                const issues = interventionModal.issues || [];
+                const selected = new Set(interventionModal.selectedIssueEventIds || []);
+                const selectedCount = issues.filter((i) => selected.has(i.eventId)).length;
+                const adjustResult = interventionModal.adjustResult;
+                return (
+                  <>
+                    <div className="muted small" style={{ marginBottom: '0.5rem' }}>
+                      Current: <strong>{totals.absent}</strong> absence{totals.absent === 1 ? '' : 's'} · <strong>{totals.late}</strong> late{totals.late === 1 ? '' : 's'}
+                      {adjustResult?.totalsBefore && adjustResult?.totalsAfter ? (
+                        <span>
+                          {' '}· last change: absences {adjustResult.totalsBefore.absent}→{adjustResult.totalsAfter.absent}, lates {adjustResult.totalsBefore.late}→{adjustResult.totalsAfter.late}
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="form grid-form">
+                      <label className="span-2">
+                        <span>Special remark</span>
+                        <input
+                          type="text"
+                          maxLength={200}
+                          value={interventionModal.remark}
+                          onChange={(e) => setInterventionModal((m) => ({ ...m, remark: e.target.value }))}
+                          placeholder="e.g. Passed after intervention"
+                        />
+                        {(interventionModal.remarkSuggestions || []).length > 0 && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem', marginTop: '0.3rem' }}>
+                            {interventionModal.remarkSuggestions.map((s) => (
+                              <button
+                                key={s}
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => setInterventionModal((m) => ({ ...m, remark: s }))}
+                              >
+                                {s}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </label>
+                      <label className="span-2">
+                        <span>Proof / note (optional)</span>
+                        <textarea
+                          rows={2}
+                          maxLength={1000}
+                          value={interventionModal.proofNote}
+                          onChange={(e) => setInterventionModal((m) => ({ ...m, proofNote: e.target.value }))}
+                          placeholder="e.g. Student submitted make-up activities; attendance plan agreed; intervention verified."
+                        />
+                      </label>
+                    </div>
+
+                    {interventionModal.issuesLoading ? (
+                      <div className="muted small" style={{ marginTop: '0.5rem' }}>Loading absence/lates…</div>
+                    ) : interventionModal.issuesError ? (
+                      <div className="alert alert-error" style={{ marginTop: '0.5rem' }}>{interventionModal.issuesError}</div>
+                    ) : issues.length === 0 ? (
+                      <div className="muted small" style={{ marginTop: '0.5rem' }}>No absences or lates to convert. Nothing to adjust.</div>
+                    ) : (
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.6rem' }}>
+                          <div className="muted small">{selectedCount} of {issues.length} selected</div>
+                          <div style={{ display: 'flex', gap: '0.4rem' }}>
+                            <button type="button" className="btn btn-sm" onClick={() => setAllIssuesSelected(true)}>Select all</button>
+                            <button type="button" className="btn btn-sm" onClick={() => setAllIssuesSelected(false)}>Clear</button>
+                          </div>
+                        </div>
+                        <div style={{ maxHeight: '220px', overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: '8px', marginTop: '0.4rem' }}>
+                          <table className="table" style={{ margin: 0 }}>
+                            <thead>
+                              <tr><th style={{ width: '2rem' }}></th><th>Event</th><th>Date</th><th>Currently</th></tr>
+                            </thead>
+                            <tbody>
+                              {issues.map((i) => (
+                                <tr key={i.eventId}>
+                                  <td>
+                                    <input
+                                      type="checkbox"
+                                      checked={selected.has(i.eventId)}
+                                      onChange={() => toggleIssueSelection(i.eventId)}
+                                      aria-label={`Select ${i.kind} on ${i.eventName} ${i.eventDate}`}
+                                    />
+                                  </td>
+                                  <td className="small">{i.eventName}{i.hasRecord ? '' : ' · no record'}</td>
+                                  <td className="small">{i.eventDate}</td>
+                                  <td>
+                                    <span className={`pill ${i.kind === 'absent' ? 'pill-red' : 'pill-amber'}`}>{i.kind === 'absent' ? 'Absent' : 'Late'}</span>
+                                    {i.remark ? <div className="muted small">remark: {i.remark}</div> : null}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.6rem', alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={interventionModal.adjusting || !selectedCount}
+                            onClick={() => applyAttendanceAdjustment('selected')}
+                          >
+                            {interventionModal.adjusting ? 'Saving…' : `Turn selected into present (${selectedCount})`}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={interventionModal.adjusting || !issues.length}
+                            onClick={() => applyAttendanceAdjustment('all')}
+                          >
+                            {interventionModal.adjusting ? 'Saving…' : `Turn ALL absences & lates into present (${issues.length})`}
+                          </button>
+                        </div>
+                      </>
+                    )}
+
+                    {adjustResult ? (
+                      <div className="alert alert-success" style={{ marginTop: '0.6rem' }}>
+                        Converted {adjustResult.convertedCount} occurrence{adjustResult.convertedCount === 1 ? '' : 's'} to present
+                        {adjustResult.remark ? ` · remark "${adjustResult.remark}"` : ''}
+                        {adjustResult.totalsBefore && adjustResult.totalsAfter
+                          ? ` · absences ${adjustResult.totalsBefore.absent}→${adjustResult.totalsAfter.absent}, lates ${adjustResult.totalsBefore.late}→${adjustResult.totalsAfter.late}`
+                          : ''}
+                        {adjustResult.skipped?.length ? ` · ${adjustResult.skipped.length} skipped` : ''}
+                      </div>
+                    ) : null}
+                    {interventionModal.adjustError ? <div className="alert alert-error" style={{ marginTop: '0.6rem' }}>{interventionModal.adjustError}</div> : null}
+                  </>
+                );
+              })()}
             </section>
 
             <form className="event-form-section" onSubmit={saveInterventionRecord}>

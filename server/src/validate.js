@@ -94,8 +94,17 @@ export const schemas = {
     studentId: z.coerce.number().int().positive(),
     status: z.enum(['early', 'on-time', 'late', 'present', 'absent', 'excused']).optional().default('present'),
     note: z.string().trim().max(1000).optional().nullable(),
+    remark: z.string().trim().max(200).optional().nullable(),
   }),
   attendanceUpdate: z.object({
+    status: z.enum(['early', 'on-time', 'late', 'present', 'absent', 'excused']).optional(),
+    note: z.string().trim().max(1000).optional().nullable(),
+    remark: z.string().trim().max(200).optional().nullable(),
+  }),
+  attendanceBulk: z.object({
+    eventId: z.coerce.number().int().positive(),
+    action: z.enum(['mark', 'mark-remaining-absent', 'excuse-selected']).default('mark'),
+    studentIds: z.array(z.coerce.number().int().positive()).max(5000).optional().default([]),
     status: z.enum(['early', 'on-time', 'late', 'present', 'absent', 'excused']).optional(),
     note: z.string().trim().max(1000).optional().nullable(),
   }),
@@ -111,6 +120,13 @@ export const schemas = {
     reason: trimmed(300).min(3, 'Reason must be between 3 and 300 characters'),
   }),
   correctionDecision: z.object({
+    note: z.string().trim().max(1000).optional().nullable(),
+  }),
+  interventionAdjustAttendance: z.object({
+    eventIds: z.array(z.coerce.number().int().positive()).max(5000).optional().nullable(),
+    kinds: z.array(z.enum(['absent', 'late'])).optional().nullable(),
+    all: z.coerce.boolean().optional(),
+    remark: z.string().trim().max(200).optional().nullable(),
     note: z.string().trim().max(1000).optional().nullable(),
   }),
   blocCreate: z.object({

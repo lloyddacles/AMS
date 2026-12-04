@@ -140,6 +140,7 @@ const SCHEMA = `
     checked_in_at TEXT,
     checked_out_at TEXT,
     marked_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    remark TEXT,
     UNIQUE (event_id, student_id)
   );
 
@@ -472,6 +473,8 @@ async function doInit() {
   await ensureColumn('notifications', 'program_id', 'program_id INTEGER');
   await ensureColumn('terms', 'min_attendance', 'min_attendance INTEGER NOT NULL DEFAULT 80');
   await makeCheckinNullable();
+  // `remark` is added after any table rebuild so it can't be dropped by it.
+  await ensureColumn('attendance', 'remark', 'remark TEXT');
   await executeMultiple(`
     CREATE INDEX IF NOT EXISTS idx_attendance_event ON attendance(event_id);
     CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance(student_id);

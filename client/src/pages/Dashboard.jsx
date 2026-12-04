@@ -15,6 +15,7 @@ import {
 import { api } from '../api.js';
 import { useAuth } from '../auth.jsx';
 import Spinner from '../components/Spinner.jsx';
+import Modal from '../components/Modal.jsx';
 
 const STATUS_COLORS = {
   early: '#06b6d4',
@@ -53,6 +54,9 @@ export default function Dashboard() {
   const { user } = useAuth();
   const [stats, setStats] = useState(null);
   const [error, setError] = useState('');
+  const [liveEvents, setLiveEvents] = useState([]);
+  const [quickBlocModal, setQuickBlocModal] = useState(null); // { event, blocs, blocIds, busy, error, loading }
+  const [quickMsg, setQuickMsg] = useState('');
 
   useEffect(() => {
     let alive = true;
@@ -61,9 +65,13 @@ export default function Dashboard() {
       if (busy) return;
       busy = true;
       try {
-        const data = await api.getDashboard();
+        const [data, board] = await Promise.all([
+          api.getDashboard(),
+          api.getLiveBoard().catch(() => ({ events: [] })),
+        ]);
         if (alive) {
           setStats(data);
+          setLiveEvents(Array.isArray(board?.events) ? board.events : []);
           setError('');
         }
       } catch (e) {
@@ -86,6 +94,45 @@ export default function Dashboard() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
+
+  async function closeFromDashboard(ev) {
+    if (!confirm(`Close "${ev.name}" and consolidate attendance?`)) return;
+    try {
+      await api.closeEvent(ev.id);
+      setQuickMsg(`Closed "${ev.name}".`);
+      setTimeout(() => setQuickMsg(''), 2500);
+      const board = await api.getLiveBoard().catch(() => ({ events: [] }));
+      setLiveEvents(Array.isArray(board?.events) ? board.events : []);
+    } catch (e) {
+      alert(e.message);
+    }
+  }
+
+  async function openQuickBlocModal(ev) {
+    setQuickBlocModal({ event: ev, blocs: [], blocIds: [], busy: false, error: '', loading: true });
+    try {
+      const blocs = await api.getBlocs().catch(() => []);
+      setQuickBlocModal({ event: ev, blocs: Array.isArray(blocs) ? blocs : [], blocIds: [], busy: false, error: '', loading: false });
+    } catch (e) {
+      setQuickBlocModal({ event: ev, blocs: [], blocIds: [], busy: false, error: e.message || 'Unable to load blocs.', loading: false });
+    }
+  }
+
+  async function applyQuickBlocs() {
+    if (!quickBlocModal?.event || !quickBlocModal.blocIds?.length) return;
+    setQuickBlocModal((m) => ({ ...m, busy: true, error: '' }));
+    try {
+      const res = await api.applyEventBlocs(quickBlocModal.event.id, quickBlocModal.blocIds.map(Number).filter(Number.isFinite));
+      const evName = quickBlocModal.event.name;
+      setQuickBlocModal(null);
+      setQuickMsg(`Applied bloc(s) to "${evName}" (+${res?.added || 0} member(s)).`);
+      setTimeout(() => setQuickMsg(''), 2500);
+      const board = await api.getLiveBoard().catch(() => ({ events: [] }));
+      setLiveEvents(Array.isArray(board?.events) ? board.events : []);
+    } catch (e) {
+      setQuickBlocModal((m) => m ? ({ ...m, busy: false, error: e.message || 'Unable to apply blocs.' }) : m);
+    }
+  }
 
   if (error) return <div className="alert alert-error">{error}</div>;
   if (!stats) {
@@ -231,6 +278,69 @@ export default function Dashboard() {
           )}
         </section>
       </div>
+
+      <section className="card dashboard-panel">
+        <div className="dash-card-head">
+          <div>
+            <h3>Quick actions (active events)</h3>
+            <p className="muted small">Start scans, close events, add blocs, or open events for filtered PDF export and attendance management.</p>
+          </div>
+          <Link className="link" to="/events">All events</Link>
+        </div>
+        {quickMsg && <div className="alert alert-info" style={{ marginTop: '0.5rem' }}>{quickMsg}</div>}
+        {liveEvents.length === 0 ? (
+          <EmptyState label="No active events right now." />
+        ) : (
+          <div style={{ display: 'grid', gap: '0.75rem' }}>
+            {liveEvents.slice(0, 8).map((ev) => (
+              <div key={ev.id} className="card" style={{ margin: 0, padding: '0.75rem 1rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <div>
+                    <div className="strong">{ev.name}</div>
+                    <div className="muted small">
+                      {ev.eventDate}{ev.startTime ? ` · ${ev.startTime}${ev.endTime ? `–${ev.endTime}` : ''}` : ''}
+                      {ev.board ? ` · ${ev.board.attended || 0}/${ev.board.expected || 0} attended` : ''}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                    <Link className="btn btn-sm btn-primary" to={`/events/${ev.id}/scan`}>Start scan</Link>
+                    <button className="btn btn-sm" onClick={() => closeFromDashboard(ev)}>Close event</button>
+                    <button className="btn btn-sm" onClick={() => openQuickBlocModal(ev)}>Add bloc</button>
+                    <Link className="btn btn-sm" to={`/events/${ev.id}`}>Export PDF / Open</Link>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {quickBlocModal && (
+        <Modal
+          title={`Add bloc(s) — ${quickBlocModal.event?.name || 'Event'}`}
+          onClose={() => !quickBlocModal.busy && setQuickBlocModal(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setQuickBlocModal(null)} disabled={quickBlocModal.busy}>Cancel</button>
+              <button className="btn btn-primary" onClick={applyQuickBlocs} disabled={quickBlocModal.busy || quickBlocModal.loading || !quickBlocModal.blocIds?.length}>
+                {quickBlocModal.busy ? 'Applying…' : `Apply ${quickBlocModal.blocIds?.length || 0} bloc(s)`}
+              </button>
+            </>
+          }
+        >
+          {quickBlocModal.loading ? <Spinner label="Loading blocs…" /> : (
+            <div className="form">
+              <p className="muted small" style={{ marginTop: 0 }}>Select bloc(s) to add their members to this event’s attendee list.</p>
+              <label>Blocs
+                <select multiple value={(quickBlocModal.blocIds || []).map(String)} onChange={(e) => setQuickBlocModal((m) => ({ ...m, blocIds: Array.from(e.target.selectedOptions).map((o) => o.value) }))} style={{ minHeight: 140 }}>
+                  {(quickBlocModal.blocs || []).map((b) => <option key={b.id} value={b.id}>{b.name}{b.memberCount != null ? ` (${b.memberCount})` : ''}</option>)}
+                </select>
+              </label>
+              {quickBlocModal.error && <div className="alert alert-error">{quickBlocModal.error}</div>}
+            </div>
+          )}
+        </Modal>
+      )}
 
       {user?.role === 'admin' && (
       <section className="card dashboard-panel">

@@ -24,6 +24,22 @@ const emptyForm = {
   programId: '',
 };
 
+const EVENT_TEMPLATE_KEY = 'attendx_event_templates_v1';
+
+function loadEventTemplates() {
+  try {
+    const raw = localStorage.getItem(EVENT_TEMPLATE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveEventTemplates(items) {
+  try { localStorage.setItem(EVENT_TEMPLATE_KEY, JSON.stringify(items)); } catch {}
+}
+
 function formatEventTime(t) {
   if (!t) return '';
   const [h, m] = String(t).split(':').map(Number);
@@ -82,6 +98,12 @@ export default function Events() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [scopeModal, setScopeModal] = useState(null); // { departmentId, programId, saving, error }
   const [pdfExport, setPdfExport] = useState(null); // { event, attendance, blocs, options, busy, loading }
+  const [eventTemplates, setEventTemplates] = useState(() => loadEventTemplates());
+  const [templateSelect, setTemplateSelect] = useState('');
+  const [templateName, setTemplateName] = useState('');
+  const [templateDefaultBlocIds, setTemplateDefaultBlocIds] = useState([]);
+  const [templateBlocs, setTemplateBlocs] = useState([]);
+  const [quickBlocModal, setQuickBlocModal] = useState(null); // { event, blocs, blocIds, busy, error }
 
   async function load() {
     setLoading(true);
@@ -108,6 +130,13 @@ export default function Events() {
     load();
   }, []);
 
+  useEffect(() => {
+    if (!editing) return;
+    let alive = true;
+    api.getBlocs().then((rows) => { if (alive) setTemplateBlocs(Array.isArray(rows) ? rows : []); }).catch(() => { if (alive) setTemplateBlocs([]); });
+    return () => { alive = false; };
+  }, [editing]);
+
   function openCreate() {
     setEditing({});
     setView('events');
@@ -119,6 +148,9 @@ export default function Events() {
       programId: !isAdmin && user?.programId ? String(user.programId) : '',
     });
     setFormError('');
+    setTemplateSelect('');
+    setTemplateName('');
+    setTemplateDefaultBlocIds([]);
   }
 
   function openEdit(ev) {
@@ -138,6 +170,68 @@ export default function Events() {
       programId: ev.programId ? String(ev.programId) : '',
     });
     setFormError('');
+    setTemplateSelect('');
+    setTemplateName('');
+    setTemplateDefaultBlocIds([]);
+  }
+
+  function applyTemplate(tpl) {
+    if (!tpl) return;
+    setForm((f) => ({
+      ...f,
+      name: tpl.namePattern || tpl.name || f.name,
+      description: tpl.description || '',
+      location: tpl.location || '',
+      startTime: tpl.startTime || '',
+      endTime: tpl.endTime || '',
+      status: tpl.status || f.status || 'active',
+      requireStudentConfirm: !!tpl.requireStudentConfirm,
+      autoConfirm: !!tpl.autoConfirm,
+      termId: tpl.termId ? String(tpl.termId) : f.termId,
+      departmentId: tpl.departmentId ? String(tpl.departmentId) : (!isAdmin && user?.departmentId ? String(user.departmentId) : f.departmentId),
+      programId: tpl.programId ? String(tpl.programId) : (!isAdmin && user?.programId ? String(user.programId) : f.programId),
+      // keep selected date as-is for convenience
+    }));
+    setTemplateDefaultBlocIds(Array.isArray(tpl.defaultBlocIds) ? tpl.defaultBlocIds.map(String) : []);
+  }
+
+  function persistTemplate() {
+    const name = String(templateName || '').trim() || String(form.name || '').trim();
+    if (!name) {
+      setFormError('Enter a template name or event name before saving a template.');
+      return;
+    }
+    const tpl = {
+      id: `tpl_${Date.now()}`,
+      templateName: String(templateName || name).trim(),
+      namePattern: form.name || '',
+      description: form.description || '',
+      location: form.location || '',
+      startTime: form.startTime || '',
+      endTime: form.endTime || '',
+      status: form.status || 'active',
+      requireStudentConfirm: !!form.requireStudentConfirm,
+      autoConfirm: !!form.autoConfirm,
+      termId: form.termId || '',
+      departmentId: form.departmentId || '',
+      programId: form.programId || '',
+      defaultBlocIds: templateDefaultBlocIds.map(Number).filter(Number.isFinite),
+      savedAt: new Date().toISOString(),
+    };
+    const next = [tpl, ...eventTemplates.filter((t) => t.templateName !== tpl.templateName)].slice(0, 30);
+    setEventTemplates(next);
+    saveEventTemplates(next);
+    setTemplateSelect(tpl.id);
+    notify({ title: 'Template saved', message: `Saved "${tpl.templateName}" for quick event creation.` }).catch(() => {});
+  }
+
+  function removeSelectedTemplate() {
+    if (!templateSelect) return;
+    const next = eventTemplates.filter((t) => t.id !== templateSelect);
+    setEventTemplates(next);
+    saveEventTemplates(next);
+    setTemplateSelect('');
+    setTemplateDefaultBlocIds([]);
   }
 
   async function save(e) {
@@ -151,12 +245,26 @@ export default function Events() {
         departmentId: form.departmentId ? Number(form.departmentId) : null,
         programId: form.programId ? Number(form.programId) : null,
       };
+      let createdEvent = null;
       if (editing?.id) await api.updateEvent(editing.id, payload);
-      else await api.createEvent(payload);
+      else createdEvent = await api.createEvent(payload);
       const wasEdit = Boolean(editing?.id);
+
+      // Optional quick-win: apply template default blocs to newly created event.
+      let blocMsg = '';
+      if (!wasEdit && createdEvent?.id && templateDefaultBlocIds.length) {
+        try {
+          const res = await api.applyEventBlocs(createdEvent.id, templateDefaultBlocIds.map(Number).filter(Number.isFinite));
+          blocMsg = ` Applied ${templateDefaultBlocIds.length} default bloc(s) (${res?.added || 0} member(s) added to attendee list).`;
+        } catch (blocErr) {
+          blocMsg = ` Event created, but default bloc application failed: ${blocErr.message || 'unknown error'}.`;
+        }
+      }
+
       setEditing(null);
+      setTemplateDefaultBlocIds([]);
       await load();
-      await notify({ title: wasEdit ? 'Event updated' : 'Event created', message: wasEdit ? 'Event details were saved successfully.' : 'The event was created successfully.' });
+      await notify({ title: wasEdit ? 'Event updated' : 'Event created', message: (wasEdit ? 'Event details were saved successfully.' : 'The event was created successfully.') + blocMsg });
     } catch (err) {
       setFormError(err.message);
     } finally {
@@ -195,6 +303,42 @@ export default function Events() {
       await notify({ title: 'Event restored', message: `"${ev.name}" was restored from archive.` });
     } catch (e) {
       await notify({ title: 'Action failed', message: e.message || 'Unable to restore the event.' });
+    }
+  }
+
+  async function quickClose(ev) {
+    const ok = await confirm({ title: 'Close event', message: `Close "${ev.name}" and consolidate attendance?\n\nEvery student without a check-in will be marked absent and the final report will be locked.`, confirmLabel: 'Close event' });
+    if (!ok) return;
+    try {
+      await api.closeEvent(ev.id);
+      await load();
+      await notify({ title: 'Event closed', message: `"${ev.name}" was closed and attendance consolidated.` });
+    } catch (e) {
+      await notify({ title: 'Action failed', message: e.message || 'Unable to close the event.' });
+    }
+  }
+
+  async function openQuickBlocModal(ev) {
+    setQuickBlocModal({ event: ev, blocs: [], blocIds: [], busy: false, error: '', loading: true });
+    try {
+      const blocs = await api.getBlocs().catch(() => []);
+      setQuickBlocModal({ event: ev, blocs: Array.isArray(blocs) ? blocs : [], blocIds: [], busy: false, error: '', loading: false });
+    } catch (e) {
+      setQuickBlocModal({ event: ev, blocs: [], blocIds: [], busy: false, error: e.message || 'Unable to load blocs.', loading: false });
+    }
+  }
+
+  async function applyQuickBlocs() {
+    if (!quickBlocModal?.event || !quickBlocModal.blocIds?.length) return;
+    setQuickBlocModal((m) => ({ ...m, busy: true, error: '' }));
+    try {
+      const res = await api.applyEventBlocs(quickBlocModal.event.id, quickBlocModal.blocIds.map(Number).filter(Number.isFinite));
+      const evName = quickBlocModal.event.name;
+      setQuickBlocModal(null);
+      await load();
+      await notify({ title: 'Bloc(s) applied', message: `Added ${res?.added || 0} member(s) to "${evName}".` });
+    } catch (e) {
+      setQuickBlocModal((m) => m ? ({ ...m, busy: false, error: e.message || 'Unable to apply blocs.' }) : m);
     }
   }
 
@@ -582,8 +726,10 @@ export default function Events() {
                   </>
                 ) : (
                   <>
-                    {phase === 'active' && <Link className="btn btn-sm btn-primary" to={`/events/${ev.id}/scan`}>Scan</Link>}
+                    {phase === 'active' && <Link className="btn btn-sm btn-primary" to={`/events/${ev.id}/scan`}>Start scan</Link>}
                     <Link className={`btn btn-sm ${phase === 'active' ? '' : 'btn-primary'}`} to={`/events/${ev.id}`}>Open</Link>
+                    {ev.status === 'active' && <button className="btn btn-sm" onClick={() => quickClose(ev)}>Close</button>}
+                    <button className="btn btn-sm" onClick={() => openQuickBlocModal(ev)}>Add bloc</button>
                     <button className="btn btn-sm" onClick={() => openEventPdfExport(ev)}>Export PDF…</button>
                     <button className="btn btn-sm" onClick={() => openEdit(ev)}>Edit</button>
                     {ev.status === 'closed' && <button className="btn btn-sm" onClick={() => archive(ev)} title="Move to the Archived section">Archive</button>}
@@ -611,6 +757,52 @@ export default function Events() {
           }
         >
           <form className="form event-form" onSubmit={save}>
+            <section className="event-form-section">
+              <div className="event-form-section-head">
+                <h4>Event preset / template</h4>
+                <p className="muted small">Reuse common event setups. Save the current form as a preset, or apply one to fill details quickly (date is kept so you can create today’s event fast).</p>
+              </div>
+              <div className="form grid-form">
+                <label className="span-2">
+                  <span>Apply preset</span>
+                  <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <select value={templateSelect} onChange={(e) => {
+                      const id = e.target.value;
+                      setTemplateSelect(id);
+                      const tpl = eventTemplates.find((t) => t.id === id);
+                      if (tpl) { applyTemplate(tpl); setTemplateName(tpl.templateName || ''); }
+                    }} style={{ minWidth: 220, flex: '1 1 220px' }}>
+                      <option value="">— Select a saved preset —</option>
+                      {eventTemplates.map((t) => <option key={t.id} value={t.id}>{t.templateName || t.namePattern || 'Preset'}</option>)}
+                    </select>
+                    <button type="button" className="btn btn-sm" onClick={removeSelectedTemplate} disabled={!templateSelect}>Delete preset</button>
+                  </div>
+                </label>
+                <label>
+                  <span>Preset name</span>
+                  <input value={templateName} onChange={(e) => setTemplateName(e.target.value)} placeholder="e.g. Weekly Assembly (BSIS)" />
+                </label>
+                <label>
+                  <span>&nbsp;</span>
+                  <button type="button" className="btn btn-sm" onClick={persistTemplate}>Save current as preset</button>
+                </label>
+                <label className="span-2">
+                  <span>Default blocs to apply on create (optional)</span>
+                  <select
+                    multiple
+                    value={templateDefaultBlocIds.map(String)}
+                    onChange={(e) => setTemplateDefaultBlocIds(Array.from(e.target.selectedOptions).map((o) => o.value))}
+                    style={{ minHeight: 90 }}
+                  >
+                    {templateBlocs.map((b) => (
+                      <option key={b.id} value={b.id}>{b.name}{b.memberCount != null ? ` (${b.memberCount})` : ''}</option>
+                    ))}
+                  </select>
+                  <span className="muted small">When creating a new event from this setup, selected blocs will be added to the attendee list after the event is created. Manage blocs in the Blocs section.</span>
+                </label>
+              </div>
+            </section>
+
             <section className="event-form-section">
               <div className="event-form-section-head">
                 <h4>Event details</h4>
@@ -809,6 +1001,47 @@ export default function Events() {
             </label>
             {scopeModal.error && <div className="alert alert-error">{scopeModal.error}</div>}
           </form>
+        </Modal>
+      )}
+
+      {quickBlocModal && (
+        <Modal
+          title={`Add bloc(s) — ${quickBlocModal.event?.name || 'Event'}`}
+          onClose={() => !quickBlocModal.busy && setQuickBlocModal(null)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setQuickBlocModal(null)} disabled={quickBlocModal.busy}>Cancel</button>
+              <button className="btn btn-primary" onClick={applyQuickBlocs} disabled={quickBlocModal.busy || quickBlocModal.loading || !quickBlocModal.blocIds?.length}>
+                {quickBlocModal.busy ? 'Applying…' : `Apply ${quickBlocModal.blocIds?.length || 0} bloc(s)`}
+              </button>
+            </>
+          }
+        >
+          {quickBlocModal.loading ? (
+            <Spinner label="Loading blocs…" size="md" variant="panel" />
+          ) : (
+            <div className="form">
+              <p className="muted small" style={{ marginTop: 0 }}>Select bloc(s) to add their members to this event’s attendee list. This uses the existing “apply blocs” behavior (adds members back onto the roster).</p>
+              <label>
+                Blocs
+                <select
+                  multiple
+                  value={(quickBlocModal.blocIds || []).map(String)}
+                  onChange={(e) => {
+                    const ids = Array.from(e.target.selectedOptions).map((o) => o.value);
+                    setQuickBlocModal((m) => ({ ...m, blocIds: ids }));
+                  }}
+                  style={{ minHeight: 140 }}
+                >
+                  {(quickBlocModal.blocs || []).map((b) => (
+                    <option key={b.id} value={b.id}>{b.name}{b.memberCount != null ? ` (${b.memberCount})` : ''}{b.programName ? ` · ${b.programName}` : b.departmentName ? ` · ${b.departmentName}` : ''}</option>
+                  ))}
+                </select>
+              </label>
+              {quickBlocModal.blocs?.length === 0 && <div className="muted small">No blocs available. Create blocs in the Blocs section first.</div>}
+              {quickBlocModal.error && <div className="alert alert-error">{quickBlocModal.error}</div>}
+            </div>
+          )}
         </Modal>
       )}
 

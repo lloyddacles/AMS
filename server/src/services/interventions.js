@@ -3,6 +3,25 @@ import { buildRiskModel } from './risk.js';
 import { buildOverview } from './reports.js';
 import { logAudit } from './audit.js';
 import { studentScopeFilter } from './academic.js';
+import { absentCutoff, displayStatus, studentStatusExcuseReason } from '../classify.js';
+import { exclusionsByEvent } from './roster.js';
+import { refreshClosedSummary } from './eventSummary.js';
+
+// Default special remark applied when an absence/lates is converted to present
+// after a student complies (e.g. submits activities) or an intervention works.
+export const DEFAULT_INTERVENTION_REMARK = 'Passed after intervention';
+
+// Suggested remarks for attendance adjusted after an intervention.
+export const INTERVENTION_REMARK_SUGGESTIONS = [
+  'Passed after intervention',
+  'Activities submitted',
+  'Complied after reminder',
+  'Excused after intervention',
+  'Attendance corrected after review',
+];
+
+// Statuses that can be reduced/converted to present after an intervention.
+export const ADJUSTABLE_ISSUE_KINDS = ['absent', 'late'];
 
 export const CAUSE_CATEGORIES = [
   'Medical Issues',
@@ -315,4 +334,238 @@ export async function buildSummaryDraft(studentId, { causeCategory, causeDetails
     recordedBy: 'Staff',
   });
   return { student, flags, summary, suggestedCauseDetails, suggestedAction, causeCategories: CAUSE_CATEGORIES };
+}
+
+// ---------------------------------------------------------------------------
+// Attendance adjustment after intervention
+//
+// When a student complies with absences by submitting activities, or an
+// intervention otherwise works, staff can convert a student's absences/lates
+// into "present" while keeping a special remark (e.g. "Passed after
+// intervention"). Converting reduces the absent/late totals because those
+// totals are derived from the attendance records.
+// ---------------------------------------------------------------------------
+
+async function studentAttendanceTotals(studentId, user) {
+  const model = await buildRiskModel({ user });
+  const r = model.byStudent.get(Number(studentId));
+  const raw = r?.raw || {};
+  return {
+    absent: Number(raw.absent || 0),
+    late: Number(raw.late || 0),
+    attended: Number(raw.attended || 0),
+    excused: Number(raw.excused || 0),
+    total: Number(raw.total || 0),
+    streak: Number(raw.streak || 0),
+    lateStreak: Number(raw.lateStreak || 0),
+  };
+}
+
+// Scan a student's events and return each occurrence currently counted as
+// 'absent' or 'late'. Includes unmarked absences (no attendance row once the
+// event's cutoff has passed). Non-attending student statuses (Deceased/
+// Dropped/LOA) auto-excuse and produce no issues.
+async function scanStudentAttendanceIssues(studentId, user) {
+  studentId = Number(studentId);
+  const student = await getScopedStudentBasic(studentId, user);
+  if (!student) return null;
+  const events = await all(
+    `SELECT id, name, event_date AS eventDate, start_time AS startTime, end_time AS endTime,
+            status, archived, series_id AS seriesId
+     FROM events ORDER BY event_date ASC, id ASC`
+  );
+  const issues = [];
+  if (!events.length) return { student, issues };
+  const ids = events.map((e) => e.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const records = await all(
+    `SELECT a.id AS id, a.event_id AS eventId, a.status, a.method,
+            a.checked_in_at AS checkedInAt, a.note, a.remark
+     FROM attendance a
+     WHERE a.student_id = ? AND a.event_id IN (${placeholders})`,
+    [studentId, ...ids]
+  );
+  const recByEvent = new Map(records.map((r) => [Number(r.eventId), r]));
+  const excluded = await exclusionsByEvent(ids);
+  const now = new Date();
+  const studentExcuse = studentStatusExcuseReason(student.status);
+  if (!studentExcuse) {
+    for (const e of events) {
+      const ex = excluded.get(Number(e.id));
+      if (ex && ex.has(Number(studentId))) continue;
+      const rec = recByEvent.get(Number(e.id));
+      let cls;
+      if (rec) cls = displayStatus(e, rec);
+      else {
+        const cutoff = absentCutoff(e);
+        cls = cutoff && now > cutoff ? 'absent' : null;
+      }
+      if (cls !== 'absent' && cls !== 'late') continue;
+      issues.push({
+        eventId: Number(e.id),
+        eventName: e.name,
+        eventDate: e.eventDate,
+        startTime: e.startTime,
+        endTime: e.endTime,
+        eventStatus: e.status,
+        eventArchived: Number(e.archived) ? 1 : 0,
+        kind: cls,
+        attendanceId: rec?.id != null ? Number(rec.id) : null,
+        hasRecord: !!rec,
+        originalStatus: rec?.status ?? null,
+        originalClassification: cls,
+        note: rec?.note ?? null,
+        remark: rec?.remark ?? null,
+        recordedAt: rec?.checkedInAt ?? null,
+      });
+    }
+  }
+  return { student, issues };
+}
+
+// List a student's current absence/lates occurrences plus totals, for an
+// admin to pick which ones to convert to present after an intervention.
+export async function listStudentAttendanceIssues(studentId, { user = null } = {}) {
+  const scan = await scanStudentAttendanceIssues(studentId, user);
+  if (!scan) return null;
+  const totals = await studentAttendanceTotals(studentId, user);
+  return {
+    student: scan.student,
+    issues: scan.issues,
+    totals,
+    adjustableKinds: ADJUSTABLE_ISSUE_KINDS,
+    defaultRemark: DEFAULT_INTERVENTION_REMARK,
+    remarkSuggestions: INTERVENTION_REMARK_SUGGESTIONS,
+  };
+}
+
+function normalizeRemark(value) {
+  if (value === undefined) return DEFAULT_INTERVENTION_REMARK;
+  if (value === null) return null;
+  const s = String(value).trim();
+  return s ? s.slice(0, 200) : null;
+}
+
+// Convert selected absence/lates occurrences to "present", stamping a special
+// remark (default "Passed after intervention"). Records with no attendance row
+// are created; existing rows keep their note unless a new note is supplied.
+// Closed-event summaries are refreshed and the change is audit-logged.
+export async function adjustStudentAttendance({
+  studentId,
+  eventIds = null,
+  kinds = ADJUSTABLE_ISSUE_KINDS,
+  remark = DEFAULT_INTERVENTION_REMARK,
+  note = null,
+  all = false,
+  user = null,
+} = {}) {
+  const scan = await scanStudentAttendanceIssues(studentId, user);
+  if (!scan) return { error: 'Student not found', status: 404 };
+  const { student, issues } = scan;
+
+  const kindFilter = new Set(
+    (Array.isArray(kinds) && kinds.length ? kinds : ADJUSTABLE_ISSUE_KINDS)
+      .map((k) => String(k).trim().toLowerCase())
+      .filter((k) => ADJUSTABLE_ISSUE_KINDS.includes(k))
+  );
+  const requestedIds = Array.isArray(eventIds)
+    ? new Set(eventIds.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))
+    : null;
+
+  const remarkText = normalizeRemark(remark);
+  const noteProvided = note !== undefined && note !== null;
+  const noteText = noteProvided ? String(note).trim().slice(0, 1000) : null;
+
+  const totalsBefore = await studentAttendanceTotals(studentId, user);
+
+  const eligible = issues.filter((i) => kindFilter.has(i.kind));
+  let targets;
+  let skipped = [];
+  if (requestedIds && requestedIds.size) {
+    const eligibleIds = new Set(eligible.map((i) => i.eventId));
+    targets = eligible.filter((i) => requestedIds.has(i.eventId));
+    for (const id of requestedIds) {
+      if (!eligibleIds.has(id)) skipped.push({ eventId: id, reason: 'Not a current absence/lates occurrence for this student' });
+    }
+  } else if (all) {
+    targets = eligible;
+  } else {
+    return { error: 'Provide eventIds of absence/lates occurrences to convert, or set all=true', status: 400 };
+  }
+
+  const markedBy = user?.id || null;
+  const converted = [];
+  const affectedClosedEvents = new Set();
+
+  for (const issue of targets) {
+    const beforeClassification = issue.originalClassification;
+    const beforeStatus = issue.originalStatus;
+    if (issue.attendanceId) {
+      // Re-read the current note so we can preserve it unless explicitly replaced.
+      const current = await get('SELECT note FROM attendance WHERE id = ?', [issue.attendanceId]);
+      const nextNote = noteProvided ? noteText || null : (current?.note ?? issue.note ?? null);
+      await run(
+        `UPDATE attendance SET status = 'present', method = 'manual', remark = ?, note = ?, marked_by = ? WHERE id = ?`,
+        [remarkText, nextNote, markedBy, issue.attendanceId]
+      );
+      converted.push({
+        eventId: issue.eventId,
+        eventName: issue.eventName,
+        eventDate: issue.eventDate,
+        kind: issue.kind,
+        attendanceId: issue.attendanceId,
+        created: false,
+        before: { classification: beforeClassification, status: beforeStatus },
+        after: { classification: 'present', status: 'present' },
+        remark: remarkText,
+      });
+    } else {
+      const info = await run(
+        `INSERT INTO attendance (event_id, student_id, status, method, note, checked_in_at, marked_by, remark)
+         VALUES (?, ?, 'present', 'manual', ?, NULL, ?, ?)`,
+        [issue.eventId, Number(studentId), noteProvided ? noteText || null : null, markedBy, remarkText]
+      );
+      converted.push({
+        eventId: issue.eventId,
+        eventName: issue.eventName,
+        eventDate: issue.eventDate,
+        kind: issue.kind,
+        attendanceId: Number(info.lastInsertRowid),
+        created: true,
+        before: { classification: beforeClassification, status: null },
+        after: { classification: 'present', status: 'present' },
+        remark: remarkText,
+      });
+    }
+    if (issue.eventStatus === 'closed') affectedClosedEvents.add(issue.eventId);
+  }
+
+  // Keep frozen closed-event report summaries accurate.
+  for (const eventId of affectedClosedEvents) {
+    try { await refreshClosedSummary(eventId); } catch { /* best-effort */ }
+  }
+
+  const totalsAfter = await studentAttendanceTotals(studentId, user);
+
+  await logAudit({
+    user,
+    action: 'intervention.adjust_attendance',
+    entity: 'student',
+    entityId: String(student.id),
+    detail: `${studentName(student)} · converted ${converted.length} absence/lates → present${remarkText ? ` · remark: ${remarkText}` : ''}`
+      + ` · absent ${totalsBefore.absent}→${totalsAfter.absent} · late ${totalsBefore.late}→${totalsAfter.late}`,
+  });
+
+  return {
+    student,
+    appliedStatus: 'present',
+    remark: remarkText,
+    note: noteProvided ? noteText || null : undefined,
+    requested: requestedIds ? [...requestedIds] : (all ? eligible.map((i) => i.eventId) : []),
+    converted,
+    skipped,
+    convertedCount: converted.length,
+    totalsBefore,
+    totalsAfter,
+  };
 }

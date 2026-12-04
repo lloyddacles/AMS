@@ -57,7 +57,7 @@ async function ensureAttendanceRecordAccessible(id, user) {
 }
 
 const selectFields = `a.id, a.event_id AS eventId, a.student_id AS studentId, a.status,
-  a.method, a.note, a.checked_in_at AS checkedInAt, a.checked_out_at AS checkedOutAt,
+  a.method, a.note, a.remark, a.checked_in_at AS checkedInAt, a.checked_out_at AS checkedOutAt,
   s.student_no AS studentNo, s.first_name AS firstName, s.last_name AS lastName,
   s.course, s.year_level AS yearLevel, s.section`;
 
@@ -144,20 +144,21 @@ async function todaysCheckinsForEvent(eventId) {
 }
 
 // Manual marking by staff. Only attended statuses get a time-in.
-async function markManual({ eventId, studentId, status, note, userId }) {
+async function markManual({ eventId, studentId, status, note, userId, remark }) {
   const existing = await get('SELECT * FROM attendance WHERE event_id = ? AND student_id = ?', [eventId, studentId]);
   const checkedIn = isAttendedStatus(status) ? nowUtc() : null;
   if (existing) {
     await run(
-      `UPDATE attendance SET status = ?, method = 'manual', note = ?, marked_by = ?, checked_in_at = ? WHERE id = ?`,
-      [status, note ?? existing.note, userId ?? existing.marked_by, existing.checked_in_at || checkedIn, existing.id]
+      `UPDATE attendance SET status = ?, method = 'manual', note = ?, marked_by = ?, checked_in_at = ?, remark = ? WHERE id = ?`,
+      [status, note ?? existing.note, userId ?? existing.marked_by, existing.checked_in_at || checkedIn,
+       remark === undefined ? (existing.remark ?? null) : (remark || null), existing.id]
     );
     return { row: await getAttendanceRow(existing.id), duplicate: true };
   }
   const info = await run(
-    `INSERT INTO attendance (event_id, student_id, status, method, note, marked_by, checked_in_at)
-     VALUES (?, ?, ?, 'manual', ?, ?, ?)`,
-    [eventId, studentId, status, note || null, userId || null, checkedIn]
+    `INSERT INTO attendance (event_id, student_id, status, method, note, marked_by, checked_in_at, remark)
+     VALUES (?, ?, ?, 'manual', ?, ?, ?, ?)`,
+    [eventId, studentId, status, note || null, userId || null, checkedIn, remark || null]
   );
   return { row: await getAttendanceRow(info.lastInsertRowid), duplicate: false };
 }
@@ -621,7 +622,7 @@ router.post('/scan/batch', validate(schemas.scanBatch), async (req, res) => {
 
 // Manual mark / update by student id
 router.post('/', validate(schemas.manualAttendance), async (req, res) => {
-  const { eventId, studentId, status = 'present', note } = req.body;
+  const { eventId, studentId, status = 'present', note, remark } = req.body;
   const event = await getScopedEvent(eventId, req.user);
   if (!event) return res.status(404).json({ error: 'Event not found' });
   const student = await getScopedStudent(studentId, req.user);
@@ -640,7 +641,7 @@ router.post('/', validate(schemas.manualAttendance), async (req, res) => {
     await includeStudents({ eventId: event.id, studentIds: [studentId] });
     readded = true;
   }
-  const { row, duplicate } = await markManual({ eventId, studentId, status: finalStatus, note: finalNote, userId: req.user.id });
+  const { row, duplicate } = await markManual({ eventId, studentId, status: finalStatus, note: finalNote, userId: req.user.id, remark });
   const rowWithNote = forcedReason ? { ...row, status: 'excused', note: forcedReason } : row;
   await logAudit({
     user: req.user,
@@ -652,6 +653,101 @@ router.post('/', validate(schemas.manualAttendance), async (req, res) => {
   res.status(duplicate ? 200 : 201).json({ ...rowWithNote, duplicate, autoExcused: !!forcedReason });
 });
 
+// Bulk mark attendance for selected students or all remaining (active event manual actions).
+router.post('/bulk', validate(schemas.attendanceBulk), async (req, res) => {
+  const { eventId, action, studentIds = [], status, note } = req.body || {};
+  const event = await getScopedEvent(eventId, req.user);
+  if (!event) return res.status(404).json({ error: 'Event not found' });
+  if (event.status !== 'active') {
+    return res.status(400).json({ error: 'Bulk attendance actions are available only for active events. Close/reopen as needed.' });
+  }
+
+  const requestedIds = [...new Set((Array.isArray(studentIds) ? studentIds : []).map(Number).filter(Number.isFinite))];
+  const sScope = studentScopeFilter(req.user, { studentAlias: 's', programAlias: 'p_scope' });
+  const scopedStudents = await all(
+    `SELECT s.id, s.student_no AS studentNo, s.first_name AS firstName, s.last_name AS lastName, s.status
+     FROM students s
+     LEFT JOIN programs p ON p.id = s.program_id
+     LEFT JOIN departments d ON d.id = COALESCE(s.department_id, p.department_id)
+     ${sScope.join}
+     WHERE 1=1 ${sScope.where}`,
+    sScope.params
+  );
+  const scopedById = new Map(scopedStudents.map((s) => [Number(s.id), s]));
+
+  const excluded = (await exclusionsByEvent([event.id])).get(event.id) || new Set();
+  const records = await all('SELECT id, student_id AS studentId, status, checked_in_at AS checkedInAt FROM attendance WHERE event_id = ?', [event.id]);
+  const recByStudent = new Map(records.map((r) => [Number(r.studentId), r]));
+
+  let targetIds = [];
+  let finalStatus = status || 'present';
+  let finalNote = note;
+
+  if (action === 'mark-remaining-absent') {
+    finalStatus = 'absent';
+    targetIds = scopedStudents
+      .filter((s) => !excluded.has(Number(s.id)))
+      .filter((s) => {
+        const r = recByStudent.get(Number(s.id));
+        if (studentStatusExcuseReason(s.status)) return true; // will be forced excused
+        if (!r) return true;
+        // treat pending/no checked-in auto-absent-like as remaining; keep attended/excused records
+        if (isAttendedStatus(r.status)) return false;
+        if (String(r.status) === 'excused') return false;
+        // absent/manual records can be re-marked absent/no-op
+        return true;
+      })
+      .map((s) => Number(s.id));
+  } else if (action === 'excuse-selected' || action === 'mark') {
+    if (!requestedIds.length) return res.status(400).json({ error: 'Select at least one student' });
+    targetIds = requestedIds.filter((sid) => scopedById.has(sid));
+    if (action === 'excuse-selected') finalStatus = 'excused';
+    if (!finalStatus) return res.status(400).json({ error: 'Status is required' });
+  } else {
+    return res.status(400).json({ error: 'Unsupported bulk action' });
+  }
+
+  if (finalStatus === 'excused' && !String(finalNote || '').trim()) {
+    // allow empty note for forced student-status excusals handled per-student; require for manual excuse
+    // but if all targeted are forced excused this would be fine; we'll validate per student below
+  }
+
+  let updated = 0;
+  let skipped = 0;
+  const readded = [];
+  for (const sid of targetIds) {
+    const student = scopedById.get(sid);
+    if (!student) { skipped++; continue; }
+    const forcedReason = studentStatusExcuseReason(student.status);
+    const applyStatus = forcedReason ? 'excused' : finalStatus;
+    const applyNote = forcedReason || finalNote || null;
+    if (applyStatus === 'excused' && !String(applyNote || '').trim()) {
+      skipped++;
+      continue;
+    }
+
+    // follow single-mark behavior: marking puts excluded student back on attendee list
+    if (excluded.has(sid)) {
+      await includeStudents({ eventId: event.id, studentIds: [sid] });
+      excluded.delete(sid);
+      readded.push(sid);
+    }
+
+    await markManual({ eventId: event.id, studentId: sid, status: applyStatus, note: applyNote, userId: req.user.id });
+    updated++;
+  }
+
+  await logAudit({
+    user: req.user,
+    action: 'attendance.bulk-mark',
+    entity: 'event',
+    entityId: String(event.id),
+    detail: `${action} · ${updated} updated${skipped ? `, ${skipped} skipped` : ''}${readded.length ? `, ${readded.length} re-added to attendee list` : ''}`,
+  });
+
+  res.json({ ok: true, action, eventId: event.id, updated, skipped, readded: readded.length });
+});
+
 router.put('/:id', validate(schemas.attendanceUpdate), async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid id' });
@@ -659,18 +755,20 @@ router.put('/:id', validate(schemas.attendanceUpdate), async (req, res) => {
   if (!accessible) return res.status(404).json({ error: 'Attendance record not found' });
   const existing = await get('SELECT * FROM attendance WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'Attendance record not found' });
-  const { status, note } = req.body;
+  const { status, note, remark } = req.body;
   const student = await get('SELECT status FROM students WHERE id = ?', [existing.student_id]);
   const forcedReason = studentStatusExcuseReason(student?.status);
   const nextStatus = forcedReason ? 'excused' : (status ?? existing.status);
   const nextNote = forcedReason || (note === undefined ? existing.note : note);
+  const nextRemark = remark === undefined ? (existing.remark ?? null) : (remark || null);
   if (nextStatus === 'excused' && !String(nextNote || '').trim()) {
     return res.status(400).json({ error: 'A reason is required when marking a student excused' });
   }
   const before = await getAttendanceRow(req.params.id);
-  await run("UPDATE attendance SET status = ?, note = ?, method = 'manual' WHERE id = ?", [
+  await run("UPDATE attendance SET status = ?, note = ?, remark = ?, method = 'manual' WHERE id = ?", [
     nextStatus,
     nextNote,
+    nextRemark,
     id,
   ]);
   const row = await getAttendanceRow(id);

@@ -143,6 +143,7 @@ export const api = {
     }),
   syncScans: (scans) => request('/attendance/scan/batch', { method: 'POST', body: { scans } }),
   manualAttendance: (data) => request('/attendance', { method: 'POST', body: data }),
+  bulkAttendance: (data) => request('/attendance/bulk', { method: 'POST', body: data }),
   updateAttendance: (id, data) => request(`/attendance/${id}`, { method: 'PUT', body: data }),
   deleteAttendance: (id) => request(`/attendance/${id}`, { method: 'DELETE' }),
 
@@ -157,6 +158,8 @@ export const api = {
   getStudentInterventions: (studentId) => request(`/interventions/student/${studentId}`),
   generateInterventionSummary: (studentId, data) => request(`/interventions/student/${studentId}/summary`, { method: 'POST', body: data || {} }),
   createIntervention: (data) => request('/interventions', { method: 'POST', body: data }),
+  getStudentAttendanceIssues: (studentId) => request(`/interventions/student/${studentId}/attendance-issues`),
+  adjustStudentAttendance: (studentId, data) => request(`/interventions/student/${studentId}/adjust-attendance`, { method: 'POST', body: data || {} }),
 
   getDashboard: () => request('/dashboard/stats'),
 

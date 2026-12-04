@@ -71,6 +71,10 @@ export default function EventDetail() {
   const [attendeeSearch, setAttendeeSearch] = useState('');
   const [attendeeSection, setAttendeeSection] = useState('');
   const [attendeeSel, setAttendeeSel] = useState(() => new Set());
+  const [markSel, setMarkSel] = useState(() => new Set());
+  const [bulkMarkBusy, setBulkMarkBusy] = useState(false);
+  const [bulkExcuseOpen, setBulkExcuseOpen] = useState(false);
+  const [bulkExcuseReason, setBulkExcuseReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [excuseFor, setExcuseFor] = useState(null);
   const [excuseReason, setExcuseReason] = useState('');
@@ -111,6 +115,8 @@ export default function EventDetail() {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  useEffect(() => { setMarkSel(new Set()); }, [id, search, tab]);
 
   const attendedByStudent = useMemo(() => {
     const m = {};
@@ -158,6 +164,45 @@ export default function EventDetail() {
   function flash(msg) {
     setToast(msg);
     setTimeout(() => setToast(''), 1800);
+  }
+
+  function toggleMarkSel(studentId) {
+    setMarkSel((prev) => {
+      const next = new Set(prev);
+      if (next.has(studentId)) next.delete(studentId); else next.add(studentId);
+      return next;
+    });
+  }
+
+  async function runBulkMark(action, payload = {}) {
+    setBulkMarkBusy(true);
+    try {
+      const res = await api.bulkAttendance({ eventId: Number(id), action, ...payload });
+      await load();
+      flash(`Bulk attendance: ${res.updated || 0} updated${res.skipped ? `, ${res.skipped} skipped` : ''}`);
+      if (action !== 'mark-remaining-absent') setMarkSel(new Set());
+      return res;
+    } catch (e) {
+      alert(e.message);
+      return null;
+    } finally {
+      setBulkMarkBusy(false);
+    }
+  }
+
+  async function markRemainingAbsent() {
+    if (event?.status !== 'active') return;
+    if (!confirm('Mark all remaining on-list students as absent for this active event?\n\nStudents who already have an attended/excused record will be kept. Deceased/Dropped/LOA students remain auto-excused.')) return;
+    await runBulkMark('mark-remaining-absent', { status: 'absent' });
+  }
+
+  async function confirmBulkExcuse() {
+    const reason = bulkExcuseReason.trim();
+    const ids = [...markSel];
+    if (!reason || !ids.length) return;
+    setBulkExcuseOpen(false);
+    setBulkExcuseReason('');
+    await runBulkMark('excuse-selected', { studentIds: ids, status: 'excused', note: reason });
   }
 
   async function exportPdf() {
@@ -707,6 +752,9 @@ export default function EventDetail() {
                     {a.classification === 'excused' && a.note && (
                       <div className="muted small" style={{ marginTop: '0.2rem' }}>{a.note}</div>
                     )}
+                    {a.remark && (
+                      <div className="muted small" style={{ marginTop: '0.2rem' }} title="Remark">{a.remark}</div>
+                    )}
                   </td>
                   <td className="muted">{a.method || '—'}</td>
                   <td className="muted small">{fmtTime(a.checkedInAt)}</td>
@@ -744,18 +792,87 @@ export default function EventDetail() {
 
       {tab === 'mark' && (
         <>
-          <div className="toolbar">
+          <div className="toolbar" style={{ flexWrap: 'wrap', gap: '0.5rem' }}>
             <input
               className="search"
               placeholder="Search students…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            <div className="toolbar-actions" style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                className="btn btn-sm"
+                disabled={bulkMarkBusy || filteredStudents.length === 0}
+                onClick={() => {
+                  const ids = filteredStudents.map((s) => s.id);
+                  const allSelected = ids.length > 0 && ids.every((sid) => markSel.has(sid));
+                  setMarkSel((prev) => {
+                    const next = new Set(prev);
+                    for (const sid of ids) { if (allSelected) next.delete(sid); else next.add(sid); }
+                    return next;
+                  });
+                }}
+              >
+                {filteredStudents.length > 0 && filteredStudents.every((s) => markSel.has(s.id)) ? 'Unselect filtered' : 'Select filtered'}
+              </button>
+              <span className="muted small">{markSel.size} selected</span>
+              {event.status === 'active' && (
+                <>
+                  {['present', 'late', 'absent'].map((st) => (
+                    <button
+                      key={st}
+                      className="btn btn-sm"
+                      disabled={bulkMarkBusy || markSel.size === 0}
+                      onClick={() => runBulkMark('mark', { studentIds: [...markSel], status: st })}
+                      title={`Mark selected as ${st}`}
+                    >
+                      Mark {st}
+                    </button>
+                  ))}
+                  <button
+                    className="btn btn-sm"
+                    disabled={bulkMarkBusy || markSel.size === 0}
+                    onClick={() => { setBulkExcuseReason(''); setBulkExcuseOpen(true); }}
+                  >
+                    Excuse selected
+                  </button>
+                  <button
+                    className="btn btn-sm btn-danger"
+                    disabled={bulkMarkBusy}
+                    onClick={markRemainingAbsent}
+                    title="Mark all on-list students without attended/excused records as absent"
+                  >
+                    Mark remaining as absent
+                  </button>
+                </>
+              )}
+            </div>
           </div>
+          {event.status !== 'active' && (
+            <div className="alert alert-info" style={{ marginBottom: '0.75rem' }}>
+              Bulk mark actions are available for active events. Reopen the event to apply bulk attendance changes.
+            </div>
+          )}
           <div className="card table-card">
             <table className="table">
               <thead>
                 <tr>
+                  <th className="w-check">
+                    <input
+                      type="checkbox"
+                      checked={filteredStudents.length > 0 && filteredStudents.every((s) => markSel.has(s.id))}
+                      onChange={() => {
+                        const ids = filteredStudents.map((s) => s.id);
+                        const allSelected = ids.length > 0 && ids.every((sid) => markSel.has(sid));
+                        setMarkSel((prev) => {
+                          const next = new Set(prev);
+                          for (const sid of ids) { if (allSelected) next.delete(sid); else next.add(sid); }
+                          return next;
+                        });
+                      }}
+                      aria-label="Select filtered students"
+                    />
+                  </th>
                   <th>Student No</th>
                   <th>Name</th>
                   <th>Course</th>
@@ -767,6 +884,9 @@ export default function EventDetail() {
                   const current = attendedByStudent[s.id]?.status;
                   return (
                     <tr key={s.id}>
+                      <td>
+                        <input type="checkbox" checked={markSel.has(s.id)} onChange={() => toggleMarkSel(s.id)} aria-label={`Select ${s.firstName} ${s.lastName}`} />
+                      </td>
                       <td className="mono">{s.studentNo}</td>
                       <td className="strong">
                         {s.lastName}, {s.firstName}
@@ -788,6 +908,7 @@ export default function EventDetail() {
                           key={st}
                           className={`seg-btn ${current === st ? 'active' : ''}`}
                           onClick={() => setStatus(s, st)}
+                          disabled={bulkMarkBusy}
                         >
                           {statusShort[st] || st[0].toUpperCase()}
                         </button>
@@ -796,6 +917,7 @@ export default function EventDetail() {
                         className={`seg-btn ${!current ? 'active' : ''}`}
                         onClick={() => setStatus(s, 'none')}
                         title="Clear"
+                        disabled={bulkMarkBusy}
                       >
                         ✕
                       </button>
@@ -1161,6 +1283,35 @@ export default function EventDetail() {
               Tip: Use the <strong>Attendees</strong> tab to select specific students/sections first, then choose <strong>Selected attendees</strong>. Bloc filter uses current bloc membership.
             </div>
           </div>
+        </Modal>
+      )}
+
+      {bulkExcuseOpen && (
+        <Modal
+          title={`Excuse selected students (${markSel.size})`}
+          onClose={() => setBulkExcuseOpen(false)}
+          footer={
+            <>
+              <button className="btn" onClick={() => setBulkExcuseOpen(false)}>Cancel</button>
+              <button className="btn btn-primary" onClick={confirmBulkExcuse} disabled={!bulkExcuseReason.trim() || bulkMarkBusy}>
+                {bulkMarkBusy ? 'Saving…' : 'Excuse selected'}
+              </button>
+            </>
+          }
+        >
+          <form className="form" onSubmit={(e) => { e.preventDefault(); confirmBulkExcuse(); }}>
+            <label>
+              Reason
+              <textarea
+                value={bulkExcuseReason}
+                onChange={(e) => setBulkExcuseReason(e.target.value)}
+                rows={3}
+                placeholder="e.g. Official school activity, approved excuse…"
+                autoFocus
+              />
+            </label>
+            <p className="muted small">The same reason will be applied to all selected students (Deceased/Dropped/LOA students remain auto-excused by status).</p>
+          </form>
         </Modal>
       )}
 

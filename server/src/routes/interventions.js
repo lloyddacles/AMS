@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { requireAuth } from '../middleware/auth.js';
+import { validate, schemas } from '../validate.js';
 import {
   listFlaggedForIntervention,
   listInterventions,
   createIntervention,
   buildSummaryDraft,
+  listStudentAttendanceIssues,
+  adjustStudentAttendance,
   CAUSE_CATEGORIES,
 } from '../services/interventions.js';
 
@@ -34,6 +37,22 @@ router.post('/student/:studentId/summary', async (req, res) => {
   const draft = await buildSummaryDraft(studentId, req.body || {}, req.user);
   if (!draft) return res.status(404).json({ error: 'Student not found' });
   res.json(draft);
+});
+
+router.get('/student/:studentId/attendance-issues', async (req, res) => {
+  const studentId = Number(req.params.studentId);
+  if (!Number.isInteger(studentId) || studentId <= 0) return res.status(400).json({ error: 'Invalid student id' });
+  const data = await listStudentAttendanceIssues(studentId, { user: req.user });
+  if (!data) return res.status(404).json({ error: 'Student not found' });
+  res.json(data);
+});
+
+router.post('/student/:studentId/adjust-attendance', validate(schemas.interventionAdjustAttendance), async (req, res) => {
+  const studentId = Number(req.params.studentId);
+  if (!Number.isInteger(studentId) || studentId <= 0) return res.status(400).json({ error: 'Invalid student id' });
+  const result = await adjustStudentAttendance({ ...req.body, studentId, user: req.user });
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  res.json(result);
 });
 
 router.post('/', async (req, res) => {
