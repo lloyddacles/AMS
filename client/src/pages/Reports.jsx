@@ -96,6 +96,11 @@ export default function Reports() {
   const [interventionData, setInterventionData] = useState(null);
   const [interventionModal, setInterventionModal] = useState(null); // { student, form, history, saving, generating, error }
   const [pdfExportOpen, setPdfExportOpen] = useState(false);
+  const [interventionReportFrom, setInterventionReportFrom] = useState('');
+  const [interventionReportTo, setInterventionReportTo] = useState('');
+  const [interventionReportMine, setInterventionReportMine] = useState(false);
+  const [interventionReportBusy, setInterventionReportBusy] = useState(false);
+  const [interventionReportError, setInterventionReportError] = useState('');
   const [pdfExportBusy, setPdfExportBusy] = useState(false);
   const [pdfExportSections, setPdfExportSections] = useState(null);
   const chartRefs = {
@@ -624,6 +629,24 @@ export default function Reports() {
       });
     } catch (e) {
       setInterventionModal((m) => (m ? { ...m, generating: false, error: e.message } : m));
+    }
+  }
+
+  async function generateInterventionsReportPdf() {
+    setInterventionReportBusy(true);
+    setInterventionReportError('');
+    try {
+      const report = await api.getInterventionsReport({
+        from: interventionReportFrom || undefined,
+        to: interventionReportTo || undefined,
+        createdBy: interventionReportMine && user?.id ? user.id : undefined,
+      });
+      const { exportInterventionsPdf } = await import('../pdf.js');
+      exportInterventionsPdf(report, { preparedBy: user?.name || user?.username || '' });
+    } catch (err) {
+      setInterventionReportError(err.message || 'Failed to generate interventions report');
+    } finally {
+      setInterventionReportBusy(false);
     }
   }
 
@@ -1496,6 +1519,34 @@ export default function Reports() {
                 <StatCard icon="users" accent="blue" label="High priority" value={interventionData.students.filter((s) => s.flags?.priority === 'High').length} hint="3 consecutive or high accumulation" />
                 <StatCard icon="check" accent="green" label="With recorded intervention" value={interventionData.students.filter((s) => s.latestIntervention).length} hint="Proof/action documented" />
                 <StatCard icon="shield" accent="purple" label="Needs documentation" value={interventionData.students.filter((s) => !s.latestIntervention).length} hint="No intervention record yet" />
+              </div>
+
+              <div className="card">
+                <div className="card-head">
+                  <h3>Interventions-only summary report</h3>
+                </div>
+                <p className="muted small" style={{ marginTop: 0 }}>
+                  Generate a summary of <strong>interventions only</strong> — recorded proof, causes, actions taken, and attendance adjustments
+                  (e.g. "Passed after intervention"). Download as <strong>PDF</strong> to send to your supervisor for review.
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'end', marginTop: '0.5rem' }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                    <span className="small muted">From date</span>
+                    <input type="date" value={interventionReportFrom} onChange={(e) => setInterventionReportFrom(e.target.value)} />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                    <span className="small muted">To date</span>
+                    <input type="date" value={interventionReportTo} onChange={(e) => setInterventionReportTo(e.target.value)} />
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', paddingBottom: '0.35rem' }}>
+                    <input type="checkbox" checked={interventionReportMine} onChange={(e) => setInterventionReportMine(e.target.checked)} />
+                    <span className="small">Only interventions I recorded</span>
+                  </label>
+                  <button type="button" className="btn btn-primary" disabled={interventionReportBusy} onClick={generateInterventionsReportPdf}>
+                    {interventionReportBusy ? 'Generating…' : 'Generate interventions report (PDF)'}
+                  </button>
+                </div>
+                {interventionReportError && <div className="alert alert-error" style={{ marginTop: '0.5rem' }}>{interventionReportError}</div>}
               </div>
 
               <div className="card">

@@ -186,3 +186,72 @@ describe('Subset conversion', () => {
     expect(rows[0].detail).toContain('present');
   });
 });
+
+describe('Interventions-only summary report', () => {
+  let student;
+
+  it('sets up a student and recorded interventions', async () => {
+    student = await mkStudent('INT-REP-1');
+    const ev = await mkPastEvent('Report Session');
+
+    // recorded proof intervention
+    const rec = await request(app)
+      .post('/api/interventions')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ studentId: student.id, interventionDate: '2024-05-01', causeCategory: 'Medical Issues', actionTaken: 'Met with student; medical note provided.', causeDetails: 'Sick' });
+    expect(rec.status).toBe(201);
+
+    // attendance adjustment (auto-documents an intervention proof record)
+    const adj = await request(app)
+      .post(`/api/interventions/student/${student.id}/adjust-attendance`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ eventIds: [ev.id], kinds: ['absent'], remark: 'Passed after intervention', note: 'Submitted activities' });
+    expect(adj.status).toBe(200);
+    expect(adj.body.adjustmentInterventionId).toBeTruthy();
+  });
+
+  it('returns interventions-only data with summary', async () => {
+    const res = await request(app)
+      .get('/api/interventions/report')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body.interventions)).toBe(true);
+    expect(res.body.interventions.length).toBeGreaterThanOrEqual(2);
+    expect(res.body.summary.totalInterventions).toBe(res.body.interventions.length);
+    expect(res.body.summary.distinctStudents).toBeGreaterThanOrEqual(1);
+
+    // interventions-only: every row is an intervention record
+    for (const i of res.body.interventions) {
+      expect(i.actionTaken).toBeTruthy();
+      expect(i.studentId).toBeTruthy();
+    }
+    // includes the recorded proof + the attendance adjustment source
+    const sources = new Set(res.body.interventions.map((i) => i.source));
+    expect(sources.has('recorded')).toBe(true);
+    expect(sources.has('attendance-adjustment')).toBe(true);
+  });
+
+  it('filters by student and date range', async () => {
+    const res = await request(app)
+      .get(`/api/interventions/report?studentId=${student.id}&from=2024-01-01&to=2024-12-31`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(res.status).toBe(200);
+    // from/to=2024 filters out the 2024-05 recorded one? it's in range; adjustment is today (2026) -> excluded
+    for (const i of res.body.interventions) expect(i.studentId).toBe(student.id);
+    expect(res.body.interventions.every((i) => i.interventionDate >= '2024-01-01' && i.interventionDate <= '2024-12-31')).toBe(true);
+  });
+
+  it('filters to attendance adjustments only', async () => {
+    const res = await request(app)
+      .get(`/api/interventions/report?studentId=${student.id}&source=attendance-adjustment`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(res.status).toBe(200);
+    expect(res.body.interventions.length).toBeGreaterThanOrEqual(1);
+    expect(res.body.interventions.every((i) => i.source === 'attendance-adjustment')).toBe(true);
+  });
+
+  it('requires authentication', async () => {
+    const res = await request(app).get('/api/interventions/report');
+    expect(res.status).toBe(401);
+  });
+});

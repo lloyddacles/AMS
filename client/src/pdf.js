@@ -645,3 +645,92 @@ export function exportComprehensiveReportPdf({
   const datePart = new Date().toISOString().slice(0, 10);
   doc.save(fileName || `attendance-report-${datePart}.pdf`);
 }
+
+// Interventions-only summary report. Pure intervention data (no attendance
+// risk noise), ready to download and send to a supervisor for review.
+export function exportInterventionsPdf(report, options = {}) {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const width = doc.internal.pageSize.getWidth();
+  const { preparedBy = '', fileName = null } = options;
+  const s = report?.summary || {};
+  const interventions = report?.interventions || [];
+  const filters = report?.filters || {};
+
+  const filterBits = [];
+  if (filters.from || filters.to) filterBits.push(`dates ${filters.from || '…'} → ${filters.to || '…'}`);
+  if (filters.createdBy) filterBits.push('recorded by selected staff');
+  if (filters.causeCategory) filterBits.push(`cause: ${filters.causeCategory}`);
+  if (filters.search) filterBits.push(`search: ${filters.search}`);
+  if (filters.source === 'attendance-adjustment') filterBits.push('attendance adjustments only');
+  if (filters.source === 'recorded') filterBits.push('recorded proof only');
+
+  let y = header(
+    doc,
+    'Interventions-Only Summary Report',
+    `${interventions.length} intervention${interventions.length === 1 ? '' : 's'}`
+      + `  ·  ${s.distinctStudents || 0} student${(s.distinctStudents || 0) === 1 ? '' : 's'}`
+      + `  ·  ${s.distinctStaff || 0} staff`
+      + (filterBits.length ? `  ·  ${filterBits.join('  ·  ')}` : '')
+  );
+
+  // Summary block
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Summary', 14, y + 2);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(51, 65, 85);
+  const summaryLines = [
+    `Total interventions: ${s.totalInterventions || 0}   ·   Distinct students: ${s.distinctStudents || 0}   ·   Distinct staff: ${s.distinctStaff || 0}`,
+    `Intervention date range: ${s.dateFrom || '—'} → ${s.dateTo || '—'}`,
+    `Recorded proof: ${s.bySource?.recorded || 0}   ·   Attendance adjustments (e.g. Passed after intervention): ${s.bySource?.['attendance-adjustment'] || 0}`,
+  ];
+  const causes = Object.entries(s.byCauseCategory || {}).map(([k, v]) => `${k}: ${v}`);
+  if (causes.length) summaryLines.push(`By cause: ${causes.join('; ')}`);
+  y += 6;
+  for (const line of summaryLines) {
+    const wrapped = doc.splitTextToSize(line, width - 28);
+    doc.text(wrapped, 14, y);
+    y += wrapped.length * 4.4 + 1.2;
+  }
+  y += 3;
+
+  if (interventions.length) {
+    autoTable(doc, {
+      startY: y,
+      head: [['Date', 'Student', 'Source', 'Cause', 'Action taken / remark', 'Recorded by']],
+      body: interventions.map((i) => [
+        i.interventionDate || '—',
+        `${i.studentNo ? `${i.studentNo} ` : ''}${i.name || `${i.lastName || ''}, ${i.firstName || ''}`.replace(/^,\s*/, '').trim()}`,
+        i.source === 'attendance-adjustment' ? 'Attendance adjustment' : 'Recorded proof',
+        i.causeCategory || 'Unspecified',
+        [i.actionTaken, i.causeDetails ? `Cause: ${i.causeDetails}` : null, i.flaggedTriggers ? `Flagged: ${i.flaggedTriggers}` : null].filter(Boolean).join('\n'),
+        i.createdByName || 'Staff',
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: PRIMARY, fontSize: 8 },
+      styles: { fontSize: 7.5, cellPadding: 1.4, valign: 'top', overflow: 'linebreak' },
+      columnStyles: {
+        0: { cellWidth: 22 },
+        1: { cellWidth: 38 },
+        2: { cellWidth: 24 },
+        3: { cellWidth: 30 },
+        4: { cellWidth: 'auto' },
+        5: { cellWidth: 30 },
+      },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+      margin: { left: 14, right: 14 },
+      didDrawPage: () => {},
+    });
+  } else {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(...MUTED);
+    doc.text('No interventions recorded for the selected filters.', 14, y + 4);
+  }
+
+  footer(doc, { preparedBy });
+  const datePart = new Date().toISOString().slice(0, 10);
+  doc.save(fileName || `interventions-report-${datePart}.pdf`);
+}

@@ -547,6 +547,29 @@ export async function adjustStudentAttendance({
 
   const totalsAfter = await studentAttendanceTotals(studentId, user);
 
+  // Document the attendance adjustment as an intervention proof record so it
+  // appears in intervention history and the interventions-only summary report.
+  let adjustmentInterventionId = null;
+  if (converted.length) {
+    const proofBits = [];
+    if (noteProvided && noteText) proofBits.push(`Proof: ${noteText}`);
+    if (remarkText) proofBits.push(`Remark: ${remarkText}`);
+    const actionTaken = `Converted ${converted.length} absence/lates occurrence(s) to present after intervention`
+      + (proofBits.length ? ` · ${proofBits.join(' · ')}` : '');
+    const flaggedTriggers = `absent ${totalsBefore.absent}→${totalsAfter.absent}; late ${totalsBefore.late}→${totalsAfter.late}`;
+    const interventionDate = new Date().toISOString().slice(0, 10);
+    const recordedBy = user?.name || user?.username || 'Staff';
+    const summary = `${studentName(student)}: ${actionTaken}. Attendance snapshot: `
+      + `absent ${totalsBefore.absent}→${totalsAfter.absent}, late ${totalsBefore.late}→${totalsAfter.late}. `
+      + `Recorded by: ${recordedBy}.`;
+    const info = await run(
+      `INSERT INTO student_interventions (student_id, intervention_date, flagged_triggers, cause_category, cause_details, action_taken, summary, status, created_by, created_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?)`,
+      [student.id, interventionDate, flaggedTriggers, null, noteProvided && noteText ? noteText : null, actionTaken, summary, user?.id || null, recordedBy]
+    );
+    adjustmentInterventionId = Number(info.lastInsertRowid);
+  }
+
   await logAudit({
     user,
     action: 'intervention.adjust_attendance',
@@ -567,5 +590,111 @@ export async function adjustStudentAttendance({
     convertedCount: converted.length,
     totalsBefore,
     totalsAfter,
+    adjustmentInterventionId,
+  };
+}
+// ---------------------------------------------------------------------------
+// Interventions-only summary report
+//
+// A single, self-contained listing of recorded interventions (no attendance
+// risk noise) that staff can generate, download as PDF, and send for review.
+// ---------------------------------------------------------------------------
+
+export async function buildInterventionsReport({
+  user = null,
+  from = '',
+  to = '',
+  studentId = null,
+  createdBy = null,
+  causeCategory = '',
+  search = '',
+  programId = null,
+  source = '',
+} = {}) {
+  const scope = studentScopeFilter(user, { studentAlias: 's', programAlias: 'p_scope' });
+  const where = [];
+  const args = [];
+
+  const fromDate = String(from || '').trim().slice(0, 10);
+  const toDate = String(to || '').trim().slice(0, 10);
+  if (fromDate) { where.push('i.intervention_date >= ?'); args.push(fromDate); }
+  if (toDate) { where.push('i.intervention_date <= ?'); args.push(toDate); }
+  if (studentId && Number.isInteger(Number(studentId)) && Number(studentId) > 0) { where.push('i.student_id = ?'); args.push(Number(studentId)); }
+  if (createdBy && Number.isInteger(Number(createdBy)) && Number(createdBy) > 0) { where.push('i.created_by = ?'); args.push(Number(createdBy)); }
+  const cat = String(causeCategory || '').trim();
+  if (cat) { where.push('i.cause_category = ?'); args.push(cat); }
+  const q = String(search || '').trim();
+  if (q) {
+    const like = `%${q.toLowerCase()}%`;
+    where.push(`(LOWER(s.student_no) LIKE ? OR LOWER(s.first_name) LIKE ? OR LOWER(s.last_name) LIKE ?
+      OR LOWER(COALESCE(i.action_taken, '')) LIKE ? OR LOWER(COALESCE(i.cause_details, '')) LIKE ?
+      OR LOWER(COALESCE(i.cause_category, '')) LIKE ? OR LOWER(COALESCE(i.summary, '')) LIKE ?
+      OR LOWER(COALESCE(i.created_by_name, '')) LIKE ?)`);
+    args.push(like, like, like, like, like, like, like, like);
+  }
+  if (programId && Number.isInteger(Number(programId)) && Number(programId) > 0) { where.push('s.program_id = ?'); args.push(Number(programId)); }
+
+  // "attendance-adjustment" source filter: only adjustment-generated records.
+  const ADJUSTMENT_MARK = 'to present after intervention';
+  if (String(source || '').trim() === 'attendance-adjustment') {
+    where.push('i.action_taken LIKE ?');
+    args.push(`%${ADJUSTMENT_MARK}%`);
+  } else if (String(source || '').trim() === 'recorded') {
+    where.push('(i.action_taken NOT LIKE ? OR i.action_taken IS NULL)');
+    args.push(`%${ADJUSTMENT_MARK}%`);
+  }
+
+  const scopeWhere = `${where.length ? `WHERE ${where.join(' AND ')}` : 'WHERE 1=1'} ${scope.where}`;
+
+  const interventions = (await all(
+    `SELECT i.id, i.student_id AS studentId, i.intervention_date AS interventionDate,
+            i.flagged_triggers AS flaggedTriggers, i.cause_category AS causeCategory, i.cause_details AS causeDetails,
+            i.action_taken AS actionTaken, i.summary, i.status,
+            i.created_by AS createdBy, i.created_by_name AS createdByName, i.created_at AS createdAt, i.updated_at AS updatedAt,
+            s.student_no AS studentNo, s.first_name AS firstName, s.last_name AS lastName,
+            s.course, s.year_level AS yearLevel, s.section, s.status AS studentStatus,
+            s.program_id AS programId, s.department_id AS departmentId
+     FROM student_interventions i
+     JOIN students s ON s.id = i.student_id
+     ${scope.join}
+     ${scopeWhere}
+     ORDER BY i.intervention_date DESC, i.created_at DESC, i.id DESC`,
+    [...args, ...scope.params]
+  )).map((r) => ({
+    ...r,
+    name: studentName(r),
+    source: String(r.actionTaken || '').includes(ADJUSTMENT_MARK) ? 'attendance-adjustment' : 'recorded',
+  }));
+
+  // Summary aggregates (interventions only).
+  const distinctStudents = new Set(interventions.map((i) => i.studentId)).size;
+  const distinctStaff = new Set(interventions.map((i) => (i.createdByName || '').trim()).filter(Boolean)).size;
+  const byCauseCategory = {};
+  const byStatus = {};
+  const bySource = { recorded: 0, 'attendance-adjustment': 0 };
+  for (const i of interventions) {
+    const catKey = i.causeCategory || 'Unspecified';
+    byCauseCategory[catKey] = (byCauseCategory[catKey] || 0) + 1;
+    const st = i.status || 'recorded';
+    byStatus[st] = (byStatus[st] || 0) + 1;
+    bySource[i.source] = (bySource[i.source] || 0) + 1;
+  }
+  const dates = interventions.map((i) => i.interventionDate).filter(Boolean).sort();
+
+  return {
+    generatedAt: new Date().toISOString(),
+    filters: { from: fromDate || null, to: toDate || null, studentId: studentId || null, createdBy: createdBy || null, causeCategory: cat || null, search: q || null, programId: programId || null, source: source || null },
+    summary: {
+      totalInterventions: interventions.length,
+      distinctStudents,
+      distinctStaff,
+      dateFrom: dates[0] || null,
+      dateTo: dates[dates.length - 1] || null,
+      byCauseCategory,
+      byStatus,
+      bySource,
+    },
+    interventions,
+    causeCategories: CAUSE_CATEGORIES,
   };
 }

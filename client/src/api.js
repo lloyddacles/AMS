@@ -155,6 +155,7 @@ export const api = {
   getRisk: (params) => request(`/reports/risk?${new URLSearchParams(params || {}).toString()}`),
   getStudentRisk: (id, params) => request(`/reports/risk/${id}?${new URLSearchParams(params || {}).toString()}`),
   getInterventionFlags: (params) => request(`/interventions/flagged?${new URLSearchParams(params || {}).toString()}`),
+  getInterventionsReport: (params) => request(`/interventions/report?${new URLSearchParams(Object.fromEntries(Object.entries(params || {}).filter(([, v]) => v !== undefined && v !== null && v !== ''))).toString()}`),
   getStudentInterventions: (studentId) => request(`/interventions/student/${studentId}`),
   generateInterventionSummary: (studentId, data) => request(`/interventions/student/${studentId}/summary`, { method: 'POST', body: data || {} }),
   createIntervention: (data) => request('/interventions', { method: 'POST', body: data }),

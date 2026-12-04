@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, requireRole } from '../middleware/auth.js';
 import { validate, schemas } from '../validate.js';
 import {
   listFlaggedForIntervention,
@@ -8,6 +8,7 @@ import {
   buildSummaryDraft,
   listStudentAttendanceIssues,
   adjustStudentAttendance,
+  buildInterventionsReport,
   CAUSE_CATEGORIES,
 } from '../services/interventions.js';
 
@@ -21,6 +22,19 @@ router.get('/flagged', async (req, res) => {
 
 router.get('/causes', (req, res) => {
   res.json({ causeCategories: CAUSE_CATEGORIES });
+});
+
+// Interventions-only summary report (downloadable as PDF on the client).
+router.get('/report', requireRole('admin'), async (req, res) => {
+  const { from = '', to = '', studentId, createdBy, causeCategory = '', search = '', programId, source = '' } = req.query;
+  const report = await buildInterventionsReport({
+    user: req.user,
+    from, to, causeCategory, search, source,
+    studentId: studentId ? Number(studentId) : null,
+    createdBy: createdBy ? Number(createdBy) : null,
+    programId: programId ? Number(programId) : null,
+  });
+  res.json(report);
 });
 
 router.get('/student/:studentId', async (req, res) => {
