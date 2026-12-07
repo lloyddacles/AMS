@@ -163,6 +163,7 @@ export const api = {
   getDueFollowUps: (params) => request(`/interventions/follow-up/due?${new URLSearchParams(params || {}).toString()}`),
   updateInterventionOutcome: (interventionId, data) => request(`/interventions/${interventionId}/outcome`, { method: 'PUT', body: data || {} }),
   requestInterventionReview: (interventionId) => request(`/interventions/${interventionId}/request-review`, { method: 'POST', body: {} }),
+  getReviewInbox: () => request('/interventions/review-inbox'),
   reviewIntervention: (interventionId, data) => request(`/interventions/${interventionId}/review`, { method: 'POST', body: data || {} }),
   getStudentAttendanceIssues: (studentId) => request(`/interventions/student/${studentId}/attendance-issues`),
   adjustStudentAttendance: (studentId, data) => request(`/interventions/student/${studentId}/adjust-attendance`, { method: 'POST', body: data || {} }),

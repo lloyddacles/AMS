@@ -47,6 +47,17 @@ router.get('/report', async (req, res) => {
   res.json(report);
 });
 
+// Supervisor review inbox: interventions sent for review and awaiting a decision.
+router.get('/review-inbox', async (req, res) => {
+  const report = await buildInterventionsReport({ user: req.user, reviewStatus: 'pending' });
+  res.json({
+    items: report.interventions,
+    summary: report.summary,
+    reviewStatusLabels: report.reviewStatusLabels,
+    outcomeLabels: report.outcomeLabels,
+  });
+});
+
 // Vocabulary for outcome + review pickers.
 router.get('/outcomes', (req, res) => {
   res.json({ outcomes: INTERVENTION_OUTCOMES, outcomeLabels: OUTCOME_LABELS, reviewStatuses: REVIEW_STATUSES, reviewStatusLabels: REVIEW_STATUS_LABELS });

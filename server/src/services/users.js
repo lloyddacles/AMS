@@ -7,6 +7,7 @@ export const DEFAULT_PASSWORD = 'admin123';
 const PUBLIC_COLS = `
   u.id, u.username, u.name, u.role, u.avatar, u.active,
   u.must_change_password AS mustChangePassword,
+  u.course,
   u.department_id AS departmentId, u.program_id AS programId,
   d.name AS departmentName, p.name AS programName,
   u.created_at AS createdAt
@@ -55,14 +56,15 @@ export async function listUsers() {
   return all(`SELECT ${PUBLIC_COLS} ${PUBLIC_FROM} ORDER BY u.role DESC, u.name COLLATE NOCASE`);
 }
 
-export async function createUser({ username, password, name, role = 'staff', mustChangePassword = 0, departmentId = null, programId = null }) {
+export async function createUser({ username, password, name, role = 'staff', mustChangePassword = 0, departmentId = null, programId = null, course = null }) {
   const assignment = await validateAssignment({ role, departmentId, programId });
   if (!assignment.ok) throw Object.assign(new Error(assignment.error), { status: assignment.status });
   const password_hash = bcrypt.hashSync(password, 10);
+  const courseValue = String(course || '').trim() || null;
   const info = await run(
-    `INSERT INTO users (username, password_hash, name, role, must_change_password, department_id, program_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [username.trim(), password_hash, name.trim(), role, mustChangePassword ? 1 : 0, assignment.departmentId, assignment.programId]
+    `INSERT INTO users (username, password_hash, name, role, must_change_password, department_id, program_id, course)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [username.trim(), password_hash, name.trim(), role, mustChangePassword ? 1 : 0, assignment.departmentId, assignment.programId, courseValue]
   );
   return getUser(info.lastInsertRowid);
 }
@@ -122,7 +124,7 @@ async function countActiveAdmins(excludeId) {
   return row.c;
 }
 
-export async function updateUser(actorId, userId, { name, role, active, departmentId, programId }) {
+export async function updateUser(actorId, userId, { name, role, active, departmentId, programId, course }) {
   const user = await get('SELECT * FROM users WHERE id = ?', [userId]);
   if (!user) return { ok: false, status: 404, error: 'User not found' };
 
@@ -150,9 +152,10 @@ export async function updateUser(actorId, userId, { name, role, active, departme
   const assignment = await validateAssignment({ role: nextRole, departmentId: nextDepartmentId, programId: nextProgramId });
   if (!assignment.ok) return assignment;
 
+  const nextCourse = course === undefined ? (user.course || null) : (String(course || '').trim() || null);
   await run(
-    'UPDATE users SET name = ?, role = ?, active = ?, department_id = ?, program_id = ? WHERE id = ?',
-    [nextName, nextRole, nextActive, assignment.departmentId, assignment.programId, userId]
+    'UPDATE users SET name = ?, role = ?, active = ?, department_id = ?, program_id = ?, course = ? WHERE id = ?',
+    [nextName, nextRole, nextActive, assignment.departmentId, assignment.programId, nextCourse, userId]
   );
   return { ok: true, user: await getUser(userId) };
 }

@@ -17,7 +17,7 @@ router.get('/', async (req, res) => {
 });
 
 router.post('/', async (req, res) => {
-  const { username, password, name, role = 'staff', departmentId = null, programId = null } = req.body || {};
+  const { username, password, name, role = 'staff', departmentId = null, programId = null, course = null } = req.body || {};
   if (!username || !password || !name) {
     return res.status(400).json({ error: 'Username, password and name are required' });
   }
@@ -28,7 +28,7 @@ router.post('/', async (req, res) => {
     return res.status(400).json({ error: 'Invalid role' });
   }
   try {
-    const user = await createUser({ username, password, name, role, departmentId, programId });
+    const user = await createUser({ username, password, name, role, departmentId, programId, course });
     await logAudit({
       user: req.user,
       action: 'user.create',
@@ -47,8 +47,8 @@ router.post('/', async (req, res) => {
 });
 
 router.put('/:id', async (req, res) => {
-  const { name, role, active, departmentId, programId } = req.body || {};
-  const result = await updateUser(req.user.id, req.params.id, { name, role, active, departmentId, programId });
+  const { name, role, active, departmentId, programId, course } = req.body || {};
+  const result = await updateUser(req.user.id, req.params.id, { name, role, active, departmentId, programId, course });
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   await logAudit({
     user: req.user,

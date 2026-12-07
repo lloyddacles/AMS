@@ -97,6 +97,8 @@ export default function Reports() {
   const [interventionModal, setInterventionModal] = useState(null); // { student, form, history, saving, generating, error }
   const [dueFollowUps, setDueFollowUps] = useState(null);
   const [dueRecurred, setDueRecurred] = useState(false);
+  const [reviewInbox, setReviewInbox] = useState(null);
+  const [inboxDrafts, setInboxDrafts] = useState({});
   const [pdfExportOpen, setPdfExportOpen] = useState(false);
   const [interventionReportFrom, setInterventionReportFrom] = useState('');
   const [interventionReportTo, setInterventionReportTo] = useState('');
@@ -224,6 +226,16 @@ export default function Reports() {
       .catch(() => { if (alive) setDueFollowUps({ items: [] }); });
     return () => { alive = false; };
   }, [view, dueRecurred, interventionData]);
+
+  useEffect(() => {
+    if (view !== 'interventions' || user?.role !== 'admin') return undefined;
+    let alive = true;
+    api
+      .getReviewInbox()
+      .then((d) => { if (alive) setReviewInbox(d); })
+      .catch(() => { if (alive) setReviewInbox({ items: [] }); });
+    return () => { alive = false; };
+  }, [view, interventionData, user?.role]);
 
   useEffect(() => {
     setParams((prev) => {
@@ -689,6 +701,18 @@ export default function Reports() {
       await reloadInterventionHistory();
     } catch (err) {
       setInterventionModal((m) => (m ? { ...m, error: err.message } : m));
+    }
+  }
+
+  async function submitInboxReview(interventionId, reviewStatus) {
+    try {
+      const reviewerComments = inboxDrafts[interventionId] || '';
+      await api.reviewIntervention(interventionId, { reviewStatus, reviewerComments });
+      setInboxDrafts((d) => ({ ...d, [interventionId]: '' }));
+      const refreshed = await api.getInterventionFlags({ search, course }).catch(() => null);
+      if (refreshed) setInterventionData(refreshed); else await reloadInterventionHistory().catch(() => {});
+    } catch (err) {
+      setError(err.message);
     }
   }
 
@@ -1576,6 +1600,54 @@ export default function Reports() {
                 <StatCard icon="check" accent="green" label="With recorded intervention" value={interventionData.students.filter((s) => s.latestIntervention).length} hint="Proof/action documented" />
                 <StatCard icon="shield" accent="purple" label="Needs documentation" value={interventionData.students.filter((s) => !s.latestIntervention).length} hint="No intervention record yet" />
               </div>
+
+              {user?.role === 'admin' && (
+                <div className="card">
+                  <div className="card-head">
+                    <h3>Supervisor review inbox</h3>
+                    <span className="muted small">Interventions sent for review awaiting your approval.</span>
+                  </div>
+                  {!reviewInbox ? (
+                    <div className="muted small">Loading review inbox…</div>
+                  ) : !(reviewInbox.items || []).length ? (
+                    <div className="muted small">No interventions awaiting review.</div>
+                  ) : (
+                    <div style={{ display: 'grid', gap: '0.5rem', marginTop: '0.4rem' }}>
+                      {reviewInbox.items.map((i) => (
+                        <div key={i.id} style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '0.55rem 0.8rem' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <div className="strong small">{i.name} <span className="muted">{i.studentNo || ''}</span></div>
+                            <span className="muted small">{i.interventionDate} · {i.createdByName || 'Staff'}</span>
+                          </div>
+                          <div className="small" style={{ marginTop: '0.2rem' }}><strong>Action taken:</strong> {i.actionTaken}</div>
+                          {i.causeCategory ? <div className="muted small">Cause: {i.causeCategory}</div> : null}
+                          {(i.outcome && i.outcome !== 'pending') ? <div className="muted small">Outcome: {(reviewInbox.outcomeLabels || {})[i.outcome] || i.outcome}</div> : null}
+                          <div style={{ marginTop: '0.4rem', display: 'grid', gap: '0.35rem' }}>
+                            <textarea
+                              rows={2}
+                              maxLength={1000}
+                              value={inboxDrafts[i.id] || ''}
+                              onChange={(e) => setInboxDrafts((d) => ({ ...d, [i.id]: e.target.value }))}
+                              placeholder="Reviewer comments (required to request changes)…"
+                            />
+                            <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                              <button type="button" className="btn btn-sm btn-primary" onClick={() => submitInboxReview(i.id, 'approved')}>Approve</button>
+                              <button type="button" className="btn btn-sm" onClick={() => submitInboxReview(i.id, 'changes_requested')}>Request changes</button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => openInterventionModal({ id: i.studentId, studentNo: i.studentNo, name: i.name, course: i.course, flags: { triggers: [] } })}
+                              >
+                                Open
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="card">
                 <div className="card-head">

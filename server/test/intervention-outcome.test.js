@@ -236,3 +236,45 @@ describe('Report filters for review + follow-up', () => {
     }
   });
 });
+
+describe('Recurrence auto-set not_worked', () => {
+  it('auto-marks passed intervention as not_worked when recurrence found', async () => {
+    const student2 = await mkStudent('OUT-004');
+    const rec = await request(app).post('/api/interventions').set('Authorization', `Bearer ${adminToken}`)
+      .send({ studentId: student2.id, interventionDate: yesterday(), actionTaken: 'Recovery plan.', causeCategory: 'Other' });
+    const id = rec.body.intervention.id;
+    await request(app).put(`/api/interventions/${id}/outcome`).set('Authorization', `Bearer ${adminToken}`).send({ outcome: 'passed_after_intervention' });
+
+    const evRes = await request(app).post('/api/events').set('Authorization', `Bearer ${adminToken}`)
+      .send({ name: 'Recur event', eventDate: today(), startTime: '00:00', endTime: '23:59', status: 'active' });
+    expect(evRes.status).toBe(201);
+
+    const before = await request(app).get(`/api/interventions/student/${student2.id}`).set('Authorization', `Bearer ${adminToken}`);
+    expect(before.body.interventions.find((i) => i.id === id).outcome).toBe('passed_after_intervention');
+
+    // run recurrence checks
+    await request(app).get('/api/interventions/follow-up/due?recurred=1').set('Authorization', `Bearer ${adminToken}`);
+
+    const after = await request(app).get(`/api/interventions/student/${student2.id}`).set('Authorization', `Bearer ${adminToken}`);
+    expect(after.body.interventions.find((i) => i.id === id).outcome).toBe('not_worked');
+  });
+});
+
+describe('Review inbox', () => {
+  it('lists pending reviews; approve clears inbox', async () => {
+    const s = await mkStudent('OUT-005');
+    const rec = await request(app).post('/api/interventions').set('Authorization', `Bearer ${adminToken}`)
+      .send({ studentId: s.id, interventionDate: today(), actionTaken: 'Documented.', causeCategory: 'Other' });
+    const id = rec.body.intervention.id;
+    await request(app).post(`/api/interventions/${id}/request-review`).set('Authorization', `Bearer ${adminToken}`);
+
+    let inbox = await request(app).get('/api/interventions/review-inbox').set('Authorization', `Bearer ${adminToken}`);
+    expect(inbox.status).toBe(200);
+    expect(inbox.body.items.some((i) => i.id === id)).toBe(true);
+    expect(inbox.body.items.every((i) => i.reviewStatus === 'pending')).toBe(true);
+
+    await request(app).post(`/api/interventions/${id}/review`).set('Authorization', `Bearer ${adminToken}`).send({ reviewStatus: 'approved' });
+    inbox = await request(app).get('/api/interventions/review-inbox').set('Authorization', `Bearer ${adminToken}`);
+    expect(inbox.body.items.some((i) => i.id === id)).toBe(false);
+  });
+});

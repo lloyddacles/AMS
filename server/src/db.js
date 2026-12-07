@@ -80,6 +80,7 @@ const SCHEMA = `
     password_hash TEXT NOT NULL,
     name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin',
+    course TEXT,
     avatar TEXT,
     active INTEGER NOT NULL DEFAULT 1,
     must_change_password INTEGER NOT NULL DEFAULT 0,
@@ -463,6 +464,7 @@ async function doInit() {
   await ensureColumn('students', 'program_id', 'program_id INTEGER REFERENCES programs(id) ON DELETE SET NULL');
   await ensureColumn('students', 'department_id', 'department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL');
   await ensureColumn('users', 'avatar', 'avatar TEXT');
+  await ensureColumn('users', 'course', 'course TEXT');
   await ensureColumn('users', 'active', 'active INTEGER NOT NULL DEFAULT 1');
   await ensureColumn('users', 'must_change_password', 'must_change_password INTEGER NOT NULL DEFAULT 0');
   await ensureColumn('users', 'department_id', 'department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL');

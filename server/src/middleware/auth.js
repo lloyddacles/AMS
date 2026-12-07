@@ -53,6 +53,7 @@ export async function requireAuth(req, res, next) {
       programId: user.programId || null,
       departmentName: user.departmentName || null,
       programName: user.programName || null,
+      course: user.course || null,
     };
 
     // An account flagged for a mandatory password change may only call the

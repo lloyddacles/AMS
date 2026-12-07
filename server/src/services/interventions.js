@@ -976,6 +976,22 @@ export async function listDueFollowUps({ user = null, limit = 50, includeRecurre
       const scan = await scanStudentAttendanceIssues(c.studentId, user);
       const recurred = (scan?.issues || []).filter((i) => String(i.eventDate || '') > String(c.interventionDate || ''));
       if (recurred.length) {
+        // Auto-set outcome to not_worked when new absences/lates recurred after a passed intervention.
+        try {
+          const info = await run(
+            `UPDATE student_interventions SET outcome = 'not_worked', updated_at = datetime('now') WHERE id = ? AND outcome = 'passed_after_intervention'`,
+            [c.id]
+          );
+          if (info.changes) {
+            await logAudit({
+              user,
+              action: 'intervention.recurred',
+              entity: 'student',
+              entityId: String(c.studentId),
+              detail: `${studentName(c)} · intervention ${c.id} auto-marked not_worked · ${recurred.length} new absence/lates`,
+            });
+          }
+        } catch { /* best-effort */ }
         items.push({
           ...c,
           name: studentName(c),
@@ -983,6 +999,7 @@ export async function listDueFollowUps({ user = null, limit = 50, includeRecurre
           recurredCount: recurred.length,
           recurred: recurred.slice(0, 5),
           reason: `${recurred.length} new absence/lates after intervention`,
+          outcome: 'not_worked',
         });
       }
     }

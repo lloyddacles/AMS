@@ -7,7 +7,7 @@ import StatCard from '../components/StatCard.jsx';
 import Spinner from '../components/Spinner.jsx';
 import { useDialog } from '../dialogs.jsx';
 
-const emptyForm = { username: '', password: '', name: '', role: 'staff', departmentId: '', programId: '' };
+const emptyForm = { username: '', password: '', name: '', role: 'staff', departmentId: '', programId: '', course: '' };
 
 export default function Users() {
   const { user: me } = useAuth();
@@ -66,6 +66,7 @@ export default function Users() {
       role: u.role || 'staff',
       departmentId: u.departmentId ? String(u.departmentId) : '',
       programId: u.programId ? String(u.programId) : '',
+      course: u.course || '',
     });
     setFormError('');
   }
@@ -87,6 +88,7 @@ export default function Users() {
         role: form.role,
         departmentId: form.departmentId || null,
         programId: form.programId || null,
+        course: form.course?.trim() ? form.course.trim() : null,
       };
       if (editing?.id) {
         await api.updateUser(editing.id, payload);
@@ -98,6 +100,7 @@ export default function Users() {
           role: form.role,
           departmentId: form.departmentId || null,
           programId: form.programId || null,
+          course: form.course?.trim() ? form.course.trim() : null,
         });
       }
       const wasEdit = Boolean(editing?.id);
@@ -316,9 +319,20 @@ export default function Users() {
                 {programsForDept.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </select>
             </label>
+            <label className="span-2">
+              Course (optional restriction)
+              <input
+                value={form.course || ''}
+                onChange={(e) => setForm({ ...form, course: e.target.value })}
+                disabled={form.role === 'admin'}
+                placeholder="e.g. Bachelor of Science in Information Systems (matches student Course / Program Name)"
+                maxLength={120}
+              />
+            </label>
             {form.role === 'staff' && (
               <div className="muted small span-2">
-                Staff assigned to a department (and optional program) can only see students in that scope. Unassigned staff can currently see all students.
+                Staff assigned to a department (and optional program) can only see students in that scope. Add a course to narrow
+                further to students whose Course / Program Name matches. Unassigned staff can currently see all students.
               </div>
             )}
             {formError && <div className="alert alert-error span-2">{formError}</div>}

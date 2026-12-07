@@ -82,15 +82,22 @@ async function resolveProgramLink({ programId, course } = {}) {
 
 function canManageStudentForUser(user, target) {
   if (!user || user.role === 'admin') return true;
+  const course = String(user.course || '').trim();
   // Staff with no assignment remain unrestricted (legacy behavior) unless scoped.
-  if (!user.departmentId && !user.programId) return true;
+  if (!user.departmentId && !user.programId) {
+    return course ? String(target.course || '').trim().toLowerCase() === course.toLowerCase() : true;
+  }
+  let scopeMatch;
   if (user.programId) {
-    return Number(target.program_id || target.programId || 0) === Number(user.programId) ||
+    scopeMatch = Number(target.program_id || target.programId || 0) === Number(user.programId) ||
       (!target.program_id && !target.programId && Number(target.department_id || target.departmentId || 0) === Number(user.departmentId || 0));
+  } else if (user.departmentId) {
+    scopeMatch = Number(target.department_id || target.departmentId || 0) === Number(user.departmentId);
+  } else {
+    scopeMatch = true;
   }
-  if (user.departmentId) {
-    return Number(target.department_id || target.departmentId || 0) === Number(user.departmentId);
-  }
+  if (!scopeMatch) return false;
+  if (course) return String(target.course || '').trim().toLowerCase() === course.toLowerCase();
   return true;
 }
 
@@ -126,12 +133,15 @@ router.post('/', validate(schemas.studentCreate), async (req, res) => {
   if (link.error) return res.status(400).json({ error: link.error });
 
   // For scoped staff, created students must fall within their scope.
-  if (req.user.role !== 'admin' && (req.user.departmentId || req.user.programId)) {
+  if (req.user.role !== 'admin' && (req.user.departmentId || req.user.programId || req.user.course)) {
     if (req.user.programId && Number(link.programId || 0) !== Number(req.user.programId)) {
       return res.status(403).json({ error: 'You can only add students to your assigned program' });
     }
     if (!req.user.programId && req.user.departmentId && Number(link.departmentId || 0) !== Number(req.user.departmentId)) {
       return res.status(403).json({ error: 'You can only add students to your assigned department' });
+    }
+    if (req.user.course && String(link.course || '').trim().toLowerCase() !== String(req.user.course || '').trim().toLowerCase()) {
+      return res.status(403).json({ error: 'You can only add students in your assigned course' });
     }
   }
 
@@ -314,7 +324,7 @@ router.post('/bulk-update', async (req, res) => {
   }
 
   const placeholders = ids.map(() => '?').join(',');
-  const targets = await all(`SELECT id, program_id, department_id FROM students WHERE id IN (${placeholders})`, ids);
+  const targets = await all(`SELECT id, program_id, department_id, course FROM students WHERE id IN (${placeholders})`, ids);
   const allowed = targets.filter((t) => canManageStudentForUser(req.user, t));
   if (allowed.length === 0) return res.status(404).json({ error: 'No matching students found in your scope' });
 
@@ -363,12 +373,15 @@ router.put('/:id', async (req, res) => {
   }
   const link = await resolveProgramLink({ programId: programId !== undefined ? programId : existing.program_id, course: course !== undefined ? course : existing.course });
   if (link.error) return res.status(400).json({ error: link.error });
-  if (req.user.role !== 'admin' && (req.user.departmentId || req.user.programId)) {
+  if (req.user.role !== 'admin' && (req.user.departmentId || req.user.programId || req.user.course)) {
     if (req.user.programId && Number(link.programId || 0) !== Number(req.user.programId)) {
       return res.status(403).json({ error: 'You can only assign students within your assigned program' });
     }
     if (!req.user.programId && req.user.departmentId && Number(link.departmentId || 0) !== Number(req.user.departmentId)) {
       return res.status(403).json({ error: 'You can only assign students within your assigned department' });
+    }
+    if (req.user.course && String(link.course || '').trim().toLowerCase() !== String(req.user.course || '').trim().toLowerCase()) {
+      return res.status(403).json({ error: 'You can only assign students within your assigned course' });
     }
   }
   const nextStatus = status === undefined || status === null || String(status).trim() === ''

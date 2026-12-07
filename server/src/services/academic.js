@@ -178,27 +178,46 @@ export function studentScopeFilter(user, opts = {}) {
   }
   const departmentId = Number(user.departmentId || 0);
   const programId = Number(user.programId || 0);
+  const course = String(user.course || '').trim();
   if (!departmentId && !programId) {
+    // Course-only assignment: restrict to students in the assigned course.
+    if (course) {
+      return {
+        join: '',
+        where: ` AND LOWER(TRIM(COALESCE(${studentAlias}course, ''))) = LOWER(?) `,
+        params: [course],
+        scoped: true,
+        course,
+      };
+    }
     // Legacy/unassigned staff: keep existing access until explicitly assigned.
     return { join: '', where: '', params: [], scoped: false };
   }
+  // Shared "is this student in my department/program" match; `course`, when
+  // assigned, NARROWS the match (never widens it).
+  let matchSql;
+  let matchParams;
   if (programId) {
-    return {
-      join: ` LEFT JOIN programs ${programAlias} ON ${programAlias}.id = ${studentAlias}program_id `,
-      where: ` AND (${studentAlias}program_id = ? OR (${studentAlias}program_id IS NULL AND ${programAlias}.department_id = ?)) `,
-      params: [programId, departmentId || 0],
-      scoped: true,
-      departmentId: departmentId || null,
-      programId,
-    };
+    matchSql = `(${studentAlias}program_id = ? OR (${studentAlias}program_id IS NULL AND ${programAlias}.department_id = ?))`;
+    matchParams = [programId, departmentId || 0];
+  } else {
+    matchSql = `(${studentAlias}department_id = ? OR ${programAlias}.department_id = ?)`;
+    matchParams = [departmentId, departmentId];
+  }
+  let where = ` AND ${matchSql} `;
+  const params = [...matchParams];
+  if (course) {
+    where += ` AND LOWER(TRIM(COALESCE(${studentAlias}course, ''))) = LOWER(?) `;
+    params.push(course);
   }
   return {
     join: ` LEFT JOIN programs ${programAlias} ON ${programAlias}.id = ${studentAlias}program_id `,
-    where: ` AND (${studentAlias}department_id = ? OR ${programAlias}.department_id = ?) `,
-    params: [departmentId, departmentId],
+    where,
+    params,
     scoped: true,
-    departmentId,
-    programId: null,
+    departmentId: departmentId || null,
+    programId: programId || null,
+    course: course || null,
   };
 }
 
