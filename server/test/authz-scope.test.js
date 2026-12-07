@@ -364,12 +364,21 @@ describe('Authorization and department/program scoping', () => {
     expect(seriesGetB.status).toBe(404);
   });
 
-  it('enforces admin-only reports and scopes dashboard/report data to department', async () => {
-    // Reports are admin-only per app policy.
+  it('allows scoped staff reports restricted to their scope and scopes dashboard/report data to department', async () => {
+    // Staff can generate reports, restricted to their department/program; nothing from other scope leaks.
     const reportAsStaff = await request(app).get('/api/reports/overview').set('Authorization', `Bearer ${staffAToken}`);
-    expect([401, 403]).toContain(reportAsStaff.status);
-    const exportAsStaff = await request(app).get('/api/reports/export?type=overview').set('Authorization', `Bearer ${staffAToken}`);
-    expect([401, 403]).toContain(exportAsStaff.status);
+    expect(reportAsStaff.status).toBe(200);
+    const staffPayload = JSON.stringify(reportAsStaff.body);
+    expect(staffPayload).not.toContain(studentB.studentNo);
+    expect(staffPayload).not.toContain('Other Beta');
+    const staffStudentIds = (reportAsStaff.body.students || []).map((s) => s.id);
+    expect(staffStudentIds).toContain(studentA.id);
+    expect(staffStudentIds).not.toContain(studentB.id);
+
+    const exportAsStaff = await request(app).get('/api/reports/export?type=students').set('Authorization', `Bearer ${staffAToken}`);
+    expect(exportAsStaff.status).toBe(200);
+    expect(exportAsStaff.text).not.toContain(studentB.studentNo);
+    expect(exportAsStaff.text).not.toContain('Other Beta');
 
     const reportAsAdmin = await request(app).get('/api/reports/overview').set('Authorization', `Bearer ${adminToken}`);
     expect(reportAsAdmin.status).toBe(200);

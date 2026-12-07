@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { requireAuth, requireRole } from '../middleware/auth.js';
+import { requireAuth } from '../middleware/auth.js';
 import { validate, schemas } from '../validate.js';
 import {
   listFlaggedForIntervention,
@@ -25,7 +25,8 @@ router.get('/causes', (req, res) => {
 });
 
 // Interventions-only summary report (downloadable as PDF on the client).
-router.get('/report', requireRole('admin'), async (req, res) => {
+// Scoped staff see only interventions for students in their department/program.
+router.get('/report', async (req, res) => {
   const { from = '', to = '', studentId, createdBy, causeCategory = '', search = '', programId, source = '' } = req.query;
   const report = await buildInterventionsReport({
     user: req.user,

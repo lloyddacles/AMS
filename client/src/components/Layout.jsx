@@ -34,9 +34,8 @@ const NAV_SECTIONS = [
   {
     id: 'insights',
     label: 'Insights',
-    roles: ['admin'],
     items: [
-      { to: '/reports', label: 'Reports', icon: '▤', roles: ['admin'] },
+      { to: '/reports', label: 'Reports', icon: '▤' },
     ],
   },
   {

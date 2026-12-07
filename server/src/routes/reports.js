@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { get, all } from '../db.js';
-import { requireAuth, requireRole } from '../middleware/auth.js';
+import { requireAuth } from '../middleware/auth.js';
 import { displayStatus, absentCutoff } from '../classify.js';
 import { buildOverview, buildAtRisk, buildTrends, buildCompliance, eventFilter } from '../services/reports.js';
 import { buildRiskModel } from '../services/risk.js';
@@ -8,7 +8,9 @@ import { exclusionsByEvent } from '../services/roster.js';
 import { logicalUnits, seriesNameMap, aggregateUnit, unitEntries, recordsByEvent, cutoffsFor } from '../services/series.js';
 
 const router = Router();
-router.use(requireAuth, requireRole('admin'));
+// Staff can view/create/scope reports for their assigned department/program
+// (admins are unscoped); per-student scope filters are applied in services.
+router.use(requireAuth);
 
 function rangeFilters(query) {
   return {
@@ -127,7 +129,7 @@ router.get('/export', async (req, res) => {
   const range = rangeFilters(req.query);
 
   if (type === 'at-risk') {
-    const { threshold, minEvents, totalEvents, students } = await buildAtRisk({ search, course, ...range });
+    const { threshold, minEvents, totalEvents, students } = await buildAtRisk({ search, course, user: req.user, ...range });
     const headers = ['Student No', 'First Name', 'Last Name', 'Course', 'Year Level', 'Attended', 'Absent', 'Excused', 'Rate %'];
     const rows = students.map((s) => [
       s.studentNo, s.firstName, s.lastName, s.course, s.yearLevel, s.attended, s.absent, s.excused, s.rate,
@@ -141,7 +143,7 @@ router.get('/export', async (req, res) => {
   }
 
   if (type === 'compliance') {
-    const { termName, minimum, totalEvents, students } = await buildCompliance({ search, course, ...range });
+    const { termName, minimum, totalEvents, students } = await buildCompliance({ search, course, user: req.user, ...range });
     const headers = ['Student No', 'First Name', 'Last Name', 'Course', 'Year Level', 'Attended', 'Absent', 'Excused', 'Rate %', 'Needed'];
     const rows = students.map((s) => [
       s.studentNo, s.firstName, s.lastName, s.course, s.yearLevel, s.attended, s.absent, s.excused, s.rate, s.needed,
