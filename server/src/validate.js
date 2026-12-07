@@ -122,6 +122,16 @@ export const schemas = {
   correctionDecision: z.object({
     note: z.string().trim().max(1000).optional().nullable(),
   }),
+  interventionOutcome: z.object({
+    outcome: z.enum(['pending', 'passed_after_intervention', 'complied_activities', 'not_worked', 'referred', 'no_show']).optional().nullable(),
+    followUpDate: z.string().trim().max(10).optional().nullable(),
+    followUpDone: z.coerce.boolean().optional(),
+    followUpNotes: z.string().trim().max(1000).optional().nullable(),
+  }),
+  interventionReview: z.object({
+    reviewStatus: z.enum(['approved', 'changes_requested']),
+    reviewerComments: z.string().trim().max(1000).optional().nullable(),
+  }),
   interventionAdjustAttendance: z.object({
     eventIds: z.array(z.coerce.number().int().positive()).max(5000).optional().nullable(),
     kinds: z.array(z.enum(['absent', 'late'])).optional().nullable(),

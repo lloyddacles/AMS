@@ -95,6 +95,8 @@ export default function Reports() {
   const [visualGranularity, setVisualGranularity] = useState('day');
   const [interventionData, setInterventionData] = useState(null);
   const [interventionModal, setInterventionModal] = useState(null); // { student, form, history, saving, generating, error }
+  const [dueFollowUps, setDueFollowUps] = useState(null);
+  const [dueRecurred, setDueRecurred] = useState(false);
   const [pdfExportOpen, setPdfExportOpen] = useState(false);
   const [interventionReportFrom, setInterventionReportFrom] = useState('');
   const [interventionReportTo, setInterventionReportTo] = useState('');
@@ -212,6 +214,16 @@ export default function Reports() {
     }, 250);
     return () => clearTimeout(t);
   }, [view, search, course, programId]);
+
+  useEffect(() => {
+    if (view !== 'interventions') return undefined;
+    let alive = true;
+    api
+      .getDueFollowUps({ recurred: dueRecurred ? '1' : '', limit: 100 })
+      .then((d) => { if (alive) setDueFollowUps(d); })
+      .catch(() => { if (alive) setDueFollowUps({ items: [] }); });
+    return () => { alive = false; };
+  }, [view, dueRecurred, interventionData]);
 
   useEffect(() => {
     setParams((prev) => {
@@ -513,6 +525,9 @@ export default function Reports() {
         causeDetails: '',
         actionTaken: '',
         summary: '',
+        outcome: 'pending',
+        followUpDate: '',
+        followUpNotes: '',
       },
       // Attendance adjustment after intervention
       issues: null,
@@ -526,6 +541,7 @@ export default function Reports() {
       adjusting: false,
       adjustResult: null,
       adjustError: '',
+      reviewDrafts: {},
     });
     try {
       const data = await api.getStudentInterventions(student.id);
@@ -650,6 +666,43 @@ export default function Reports() {
     }
   }
 
+  async function reloadInterventionHistory() {
+    if (!interventionModal) return;
+    const history = await api.getStudentInterventions(interventionModal.student.id);
+    setInterventionModal((m) => (m ? { ...m, history } : m));
+    const refreshed = await api.getInterventionFlags({ search, course }).catch(() => null);
+    if (refreshed) setInterventionData(refreshed);
+  }
+
+  async function saveInterventionOutcome(interventionId, patch) {
+    try {
+      await api.updateInterventionOutcome(interventionId, patch);
+      await reloadInterventionHistory();
+    } catch (err) {
+      setInterventionModal((m) => (m ? { ...m, error: err.message } : m));
+    }
+  }
+
+  async function requestReview(interventionId) {
+    try {
+      await api.requestInterventionReview(interventionId);
+      await reloadInterventionHistory();
+    } catch (err) {
+      setInterventionModal((m) => (m ? { ...m, error: err.message } : m));
+    }
+  }
+
+  async function submitReview(interventionId, reviewStatus) {
+    try {
+      const reviewerComments = interventionModal?.reviewDrafts?.[interventionId] || '';
+      await api.reviewIntervention(interventionId, { reviewStatus, reviewerComments });
+      await reloadInterventionHistory();
+      setInterventionModal((m) => (m ? { ...m, reviewDrafts: { ...(m.reviewDrafts || {}), [interventionId]: '' } } : m));
+    } catch (err) {
+      setInterventionModal((m) => (m ? { ...m, error: err.message } : m));
+    }
+  }
+
   async function saveInterventionRecord(e) {
     e.preventDefault();
     if (!interventionModal) return;
@@ -661,6 +714,9 @@ export default function Reports() {
         causeCategory: interventionModal.form.causeCategory,
         causeDetails: interventionModal.form.causeDetails,
         actionTaken: interventionModal.form.actionTaken,
+        outcome: interventionModal.form.outcome || 'pending',
+        followUpDate: interventionModal.form.followUpDate || null,
+        followUpNotes: interventionModal.form.followUpNotes || '',
       });
       const [history, refreshed] = await Promise.all([
         api.getStudentInterventions(interventionModal.student.id),
@@ -1523,6 +1579,44 @@ export default function Reports() {
 
               <div className="card">
                 <div className="card-head">
+                  <h3>Due for follow-up</h3>
+                  <label className="small" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                    <input type="checkbox" checked={dueRecurred} onChange={(e) => setDueRecurred(e.target.checked)} />
+                    Also show recurred after passed intervention
+                  </label>
+                </div>
+                {!dueFollowUps ? (
+                  <div className="muted small">Loading follow-ups…</div>
+                ) : !(dueFollowUps.items || []).length ? (
+                  <div className="muted small">No follow-ups due{dueRecurred ? ' and no recurred cases' : ''}. Follow-up dates are checked per recorded intervention.</div>
+                ) : (
+                  <div style={{ display: 'grid', gap: '0.5rem', marginTop: '0.4rem' }}>
+                    {dueFollowUps.items.map((i) => (
+                      <div key={`${i.id}`} style={{ border: '1px solid #e5e7eb', borderRadius: '8px', padding: '0.55rem 0.8rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                          <div className="strong small">{i.name} <span className="muted">{i.studentNo || ''}</span></div>
+                          <span className={`pill ${i.kind === 'recurred' ? 'pill-red' : 'pill-amber'}`}>{i.kind === 'recurred' ? 'Recurred' : 'Follow-up due'}</span>
+                        </div>
+                        <div className="muted small" style={{ marginTop: '0.2rem' }}>{i.reason}</div>
+                        <div className="muted small"><strong>Action taken:</strong> {i.actionTaken}</div>
+                        {i.causeCategory ? <div className="muted small">Cause: {i.causeCategory}</div> : null}
+                        <div style={{ marginTop: '0.35rem' }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => openInterventionModal({ id: i.studentId, studentNo: i.studentNo, name: i.name, course: i.course, flags: { triggers: [] } })}
+                          >
+                            Open intervention
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="card-head">
                   <h3>Interventions-only summary report</h3>
                 </div>
                 <p className="muted small" style={{ marginTop: 0 }}>
@@ -1927,6 +2021,32 @@ export default function Reports() {
                   />
                   <span className="muted small">AI can suggest simple intervention steps you can edit before saving as proof.</span>
                 </label>
+                <label>
+                  <span>Outcome</span>
+                  <select
+                    value={interventionModal.form.outcome || 'pending'}
+                    onChange={(e) => setInterventionModal((m) => ({ ...m, form: { ...m.form, outcome: e.target.value } }))}
+                  >
+                    {['pending', 'passed_after_intervention', 'complied_activities', 'not_worked', 'referred', 'no_show'].map((o) => (
+                      <option key={o} value={o}>{({
+                        pending: 'Pending',
+                        passed_after_intervention: 'Passed after intervention',
+                        complied_activities: 'Complied (activities submitted)',
+                        not_worked: 'Intervention did not work',
+                        referred: 'Referred to another office',
+                        no_show: 'Student no-show',
+                      })[o]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>Follow-up date (optional)</span>
+                  <input
+                    type="date"
+                    value={interventionModal.form.followUpDate || ''}
+                    onChange={(e) => setInterventionModal((m) => ({ ...m, form: { ...m.form, followUpDate: e.target.value } }))}
+                  />
+                </label>
               </div>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.5rem', alignItems: 'center' }}>
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => generateInterventionDraft('all')} disabled={interventionModal.generating}>
@@ -1957,17 +2077,109 @@ export default function Reports() {
                 <div className="muted small">No interventions recorded yet.</div>
               ) : (
                 <div style={{ display: 'grid', gap: '0.6rem' }}>
-                  {interventionModal.history.interventions.map((i) => (
-                    <div key={i.id} className="card" style={{ padding: '0.7rem 0.85rem', boxShadow: 'none', border: '1px solid #e5e7eb' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
-                        <div className="strong small">{i.interventionDate} · {i.causeCategory || 'Cause not specified'}</div>
-                        <div className="muted small">{i.createdByName || 'Staff'}</div>
-                      </div>
-                      <div className="small" style={{ marginTop: '0.25rem' }}><strong>Action taken:</strong> {i.actionTaken}</div>
-                      {i.causeDetails ? <div className="muted small" style={{ marginTop: '0.2rem' }}><strong>Cause details:</strong> {i.causeDetails}</div> : null}
-                      {i.summary ? <details style={{ marginTop: '0.35rem' }}><summary className="small linklike" style={{ cursor: 'pointer' }}>View AI-generated summary</summary><div className="small muted" style={{ marginTop: '0.3rem', whiteSpace: 'pre-wrap' }}>{i.summary}</div></details> : null}
-                    </div>
-                  ))}
+                  {(() => {
+                    const history = interventionModal.history || {};
+                    const outcomes = history.outcomes || ['pending', 'passed_after_intervention', 'complied_activities', 'not_worked', 'referred', 'no_show'];
+                    const outcomeLabels = history.outcomeLabels || {};
+                    const reviewStatusLabels = history.reviewStatusLabels || {};
+                    const isAdmin = user?.role === 'admin';
+                    const reviewDrafts = interventionModal.reviewDrafts || {};
+                    return interventionModal.history.interventions.map((i) => {
+                      const outcome = i.outcome || 'pending';
+                      const reviewStatus = i.reviewStatus || 'not_requested';
+                      return (
+                        <div key={i.id} className="card" style={{ padding: '0.7rem 0.85rem', boxShadow: 'none', border: '1px solid #e5e7eb' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            <div className="strong small">{i.interventionDate} · {i.causeCategory || 'Cause not specified'}</div>
+                            <div className="muted small">{i.createdByName || 'Staff'}</div>
+                          </div>
+                          <div className="small" style={{ marginTop: '0.25rem' }}><strong>Action taken:</strong> {i.actionTaken}</div>
+                          {i.causeDetails ? <div className="muted small" style={{ marginTop: '0.2rem' }}><strong>Cause details:</strong> {i.causeDetails}</div> : null}
+                          {i.summary ? <details style={{ marginTop: '0.35rem' }}><summary className="small linklike" style={{ cursor: 'pointer' }}>View AI-generated summary</summary><div className="small muted" style={{ marginTop: '0.3rem', whiteSpace: 'pre-wrap' }}>{i.summary}</div></details> : null}
+
+                          {/* Outcome + follow-up */}
+                          <div style={{ marginTop: '0.5rem', borderTop: '1px dashed #e5e7eb', paddingTop: '0.5rem', display: 'grid', gap: '0.45rem' }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
+                              <span className="small strong">Outcome</span>
+                              {i.recurredCount > 0 ? (
+                                <span className="pill pill-red">{i.recurredCount} new absence/lates since</span>
+                              ) : null}
+                              {i.suggestedOutcome === 'not_worked' && outcome !== 'not_worked' ? (
+                                <span className="pill pill-amber">Suggested: {outcomeLabels.not_worked || 'Intervention did not work'}</span>
+                              ) : null}
+                              {outcome === 'passed_after_intervention' ? (
+                                <span className="pill pill-green">Passed after intervention</span>
+                              ) : null}
+                            </div>
+                            <div className="form grid-form" style={{ gap: '0.4rem' }}>
+                              <label>
+                                <span>Outcome</span>
+                                <select value={outcome} onChange={(e) => saveInterventionOutcome(i.id, { outcome: e.target.value })}>
+                                  {outcomes.map((o) => <option key={o} value={o}>{outcomeLabels[o] || o}</option>)}
+                                </select>
+                              </label>
+                              <label>
+                                <span>Follow-up date</span>
+                                <input
+                                  type="date"
+                                  value={i.followUpDate || ''}
+                                  onChange={(e) => saveInterventionOutcome(i.id, { followUpDate: e.target.value || null })}
+                                />
+                              </label>
+                              <label style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '0.4rem', gridColumn: '1 / -1' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={!!i.followUpDone}
+                                  onChange={(e) => saveInterventionOutcome(i.id, { followUpDone: e.target.checked })}
+                                />
+                                <span>Follow-up done</span>
+                              </label>
+                              <label className="span-2" style={{ gridColumn: '1 / -1' }}>
+                                <span>Follow-up notes</span>
+                                <textarea
+                                  key={`${i.id}-${i.updatedAt || ''}-fn`}
+                                  rows={2}
+                                  maxLength={1000}
+                                  defaultValue={i.followUpNotes || ''}
+                                  onBlur={(e) => saveInterventionOutcome(i.id, { followUpNotes: e.target.value })}
+                                  placeholder="What happened at follow-up?"
+                                />
+                              </label>
+                            </div>
+
+                            {/* Supervisor review */}
+                            <div style={{ marginTop: '0.35rem' }}>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
+                                <span className="small strong">Supervisor review</span>
+                                <span className={`pill ${reviewStatus === 'approved' ? 'pill-green' : reviewStatus === 'changes_requested' ? 'pill-red' : reviewStatus === 'pending' ? 'pill-amber' : 'pill-gray'}`}>
+                                  {reviewStatusLabels[reviewStatus] || reviewStatus}
+                                </span>
+                                {i.reviewedByName ? <span className="muted small">Reviewed by {i.reviewedByName}</span> : null}
+                                {i.reviewedAt ? <span className="muted small">{String(i.reviewedAt).replace('T', ' ').slice(0, 16)}</span> : null}
+                                <button type="button" className="btn btn-sm" onClick={() => requestReview(i.id)}>Send for review</button>
+                              </div>
+                              {i.reviewerComments ? <div className="muted small" style={{ marginTop: '0.25rem' }}><strong>Reviewer comments:</strong> {i.reviewerComments}</div> : null}
+                              {isAdmin ? (
+                                <div style={{ marginTop: '0.4rem', display: 'grid', gap: '0.35rem' }}>
+                                  <textarea
+                                    rows={2}
+                                    maxLength={1000}
+                                    value={reviewDrafts[i.id] || ''}
+                                    onChange={(e) => setInterventionModal((m) => ({ ...m, reviewDrafts: { ...(m.reviewDrafts || {}), [i.id]: e.target.value } }))}
+                                    placeholder="Reviewer comments (required to request changes)…"
+                                  />
+                                  <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
+                                    <button type="button" className="btn btn-sm btn-primary" onClick={() => submitReview(i.id, 'approved')}>Approve</button>
+                                    <button type="button" className="btn btn-sm" onClick={() => submitReview(i.id, 'changes_requested')}>Request changes</button>
+                                  </div>
+                                </div>
+                              ) : null}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
                 </div>
               )}
             </section>

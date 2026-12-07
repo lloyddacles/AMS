@@ -685,6 +685,8 @@ export function exportInterventionsPdf(report, options = {}) {
     `Total interventions: ${s.totalInterventions || 0}   ·   Distinct students: ${s.distinctStudents || 0}   ·   Distinct staff: ${s.distinctStaff || 0}`,
     `Intervention date range: ${s.dateFrom || '—'} → ${s.dateTo || '—'}`,
     `Recorded proof: ${s.bySource?.recorded || 0}   ·   Attendance adjustments (e.g. Passed after intervention): ${s.bySource?.['attendance-adjustment'] || 0}`,
+    `Follow-up due: ${s.followUpDue || 0}   ·   Follow-up pending: ${s.followUpPending || 0}   ·   Review pending: ${s.byReviewStatus?.pending || 0}   ·   Approved: ${s.byReviewStatus?.approved || 0}`,
+    `By outcome: ${Object.entries(s.byOutcome || {}).map(([k, v]) => `${(report?.outcomeLabels || {})[k] || k}: ${v}`).join('; ') || '—'}`,
   ];
   const causes = Object.entries(s.byCauseCategory || {}).map(([k, v]) => `${k}: ${v}`);
   if (causes.length) summaryLines.push(`By cause: ${causes.join('; ')}`);
@@ -697,27 +699,42 @@ export function exportInterventionsPdf(report, options = {}) {
   y += 3;
 
   if (interventions.length) {
+    const outcomeLabels = report?.outcomeLabels || {};
+    const reviewLabels = report?.reviewStatusLabels || {};
     autoTable(doc, {
       startY: y,
-      head: [['Date', 'Student', 'Source', 'Cause', 'Action taken / remark', 'Recorded by']],
+      head: [['Date', 'Student', 'Source', 'Cause', 'Action taken / remark', 'Outcome / follow-up', 'Review', 'Recorded by']],
       body: interventions.map((i) => [
         i.interventionDate || '—',
         `${i.studentNo ? `${i.studentNo} ` : ''}${i.name || `${i.lastName || ''}, ${i.firstName || ''}`.replace(/^,\s*/, '').trim()}`,
         i.source === 'attendance-adjustment' ? 'Attendance adjustment' : 'Recorded proof',
         i.causeCategory || 'Unspecified',
         [i.actionTaken, i.causeDetails ? `Cause: ${i.causeDetails}` : null, i.flaggedTriggers ? `Flagged: ${i.flaggedTriggers}` : null].filter(Boolean).join('\n'),
+        [
+          outcomeLabels[i.outcome || 'pending'] || i.outcome || 'Pending',
+          i.followUpDate ? `Follow-up: ${i.followUpDate}${i.followUpDone ? ' (done)' : ''}` : null,
+          i.followUpNotes ? `Notes: ${i.followUpNotes}` : null,
+        ].filter(Boolean).join('\n'),
+        [
+          reviewLabels[i.reviewStatus || 'not_requested'] || i.reviewStatus || 'Not requested',
+          i.reviewedByName ? `Reviewed by: ${i.reviewedByName}` : null,
+          i.reviewedAt ? `Date: ${String(i.reviewedAt).replace('T', ' ').slice(0, 16)}` : null,
+          i.reviewerComments ? `Comments: ${i.reviewerComments}` : null,
+        ].filter(Boolean).join('\n'),
         i.createdByName || 'Staff',
       ]),
       theme: 'grid',
       headStyles: { fillColor: PRIMARY, fontSize: 8 },
       styles: { fontSize: 7.5, cellPadding: 1.4, valign: 'top', overflow: 'linebreak' },
       columnStyles: {
-        0: { cellWidth: 22 },
-        1: { cellWidth: 38 },
-        2: { cellWidth: 24 },
-        3: { cellWidth: 30 },
-        4: { cellWidth: 'auto' },
-        5: { cellWidth: 30 },
+        0: { cellWidth: 20 },
+        1: { cellWidth: 34 },
+        2: { cellWidth: 22 },
+        3: { cellWidth: 26 },
+        4: { cellWidth: 55 },
+        5: { cellWidth: 'auto' },
+        6: { cellWidth: 'auto' },
+        7: { cellWidth: 28 },
       },
       alternateRowStyles: { fillColor: [248, 250, 252] },
       margin: { left: 14, right: 14 },
@@ -729,6 +746,38 @@ export function exportInterventionsPdf(report, options = {}) {
     doc.setTextColor(...MUTED);
     doc.text('No interventions recorded for the selected filters.', 14, y + 4);
   }
+
+  // Supervisor review / signature block
+  let sigY = (doc.lastAutoTable?.finalY ?? y) + 12;
+  const pageHeight = doc.internal.pageSize.getHeight();
+  if (sigY + 55 > pageHeight - 14) { doc.addPage(); sigY = 20; }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Supervisor Review & Approval', 14, sigY);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(51, 65, 85);
+  const reviewedCount = interventions.filter((i) => i.reviewStatus === 'approved').length;
+  const changesCount = interventions.filter((i) => i.reviewStatus === 'changes_requested').length;
+  doc.text(`Recorded in-system reviews: ${reviewedCount} approved · ${changesCount} changes requested · ${(s.byReviewStatus?.pending || 0)} pending`, 14, sigY + 6);
+
+  const lineW = (width - 32) / 2 - 4;
+  let ry = sigY + 14;
+  const sigLine = (label, x, yPos) => {
+    doc.setDrawColor(100, 116, 139);
+    doc.line(x, yPos, x + lineW, yPos);
+    doc.setFontSize(8);
+    doc.setTextColor(...MUTED);
+    doc.text(label, x, yPos + 4);
+  };
+  sigLine(`Prepared by${preparedBy ? `: ${preparedBy}` : ''}`, 14, ry); sigLine('Date', 14 + lineW + 4, ry); ry += 12;
+  sigLine('Reviewed / Approved by (supervisor)', 14, ry); sigLine('Date', 14 + lineW + 4, ry); ry += 12;
+  // approval checkboxes
+  doc.setFontSize(9);
+  doc.setTextColor(51, 65, 85);
+  doc.text('Approval:   [ ] Approved      [ ] Changes requested      [ ] Noted', 14, ry); ry += 8;
+  sigLine('Reviewer comments', 14, ry); sigLine('Signature', 14 + lineW + 4, ry);
 
   footer(doc, { preparedBy });
   const datePart = new Date().toISOString().slice(0, 10);

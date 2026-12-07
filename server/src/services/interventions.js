@@ -3,7 +3,7 @@ import { buildRiskModel } from './risk.js';
 import { buildOverview } from './reports.js';
 import { logAudit } from './audit.js';
 import { studentScopeFilter } from './academic.js';
-import { absentCutoff, displayStatus, studentStatusExcuseReason } from '../classify.js';
+import { absentCutoff, displayStatus, studentStatusExcuseReason, todayInTz } from '../classify.js';
 import { exclusionsByEvent } from './roster.js';
 import { refreshClosedSummary } from './eventSummary.js';
 
@@ -22,6 +22,34 @@ export const INTERVENTION_REMARK_SUGGESTIONS = [
 
 // Statuses that can be reduced/converted to present after an intervention.
 export const ADJUSTABLE_ISSUE_KINDS = ['absent', 'late'];
+
+// Intervention outcome tracking: did it work?
+export const INTERVENTION_OUTCOMES = [
+  'pending',
+  'passed_after_intervention',
+  'complied_activities',
+  'not_worked',
+  'referred',
+  'no_show',
+];
+
+export const OUTCOME_LABELS = {
+  pending: 'Pending',
+  passed_after_intervention: 'Passed after intervention',
+  complied_activities: 'Complied (activities submitted)',
+  not_worked: 'Intervention did not work',
+  referred: 'Referred to another office',
+  no_show: 'Student no-show',
+};
+
+export const REVIEW_STATUSES = ['not_requested', 'pending', 'approved', 'changes_requested'];
+
+export const REVIEW_STATUS_LABELS = {
+  not_requested: 'Not requested',
+  pending: 'Pending review',
+  approved: 'Approved',
+  changes_requested: 'Changes requested',
+};
 
 export const CAUSE_CATEGORIES = [
   'Medical Issues',
@@ -178,6 +206,11 @@ async function latestInterventionMap(studentIds = []) {
         summary: r.summary || '',
         status: r.status || 'recorded',
         createdAt: r.created_at,
+        outcome: r.outcome || 'pending',
+        followUpDate: r.follow_up_date || null,
+        followUpDone: Number(r.follow_up_done) ? 1 : 0,
+        followUpNotes: r.follow_up_notes || '',
+        reviewStatus: r.review_status || 'not_requested',
       });
     }
   }
@@ -252,14 +285,42 @@ export async function listInterventions(studentId, { user = null } = {}) {
   const interventions = await all(
     `SELECT id, student_id AS studentId, intervention_date AS interventionDate, flagged_triggers AS flaggedTriggers,
             cause_category AS causeCategory, cause_details AS causeDetails, action_taken AS actionTaken,
-            summary, status, created_by AS createdBy, created_by_name AS createdByName, created_at AS createdAt, updated_at AS updatedAt
+            summary, status, created_by AS createdBy, created_by_name AS createdByName, created_at AS createdAt, updated_at AS updatedAt,
+            outcome, follow_up_date AS followUpDate, COALESCE(follow_up_done, 0) AS followUpDone, follow_up_notes AS followUpNotes,
+            COALESCE(review_status, 'not_requested') AS reviewStatus, reviewed_by AS reviewedBy, reviewed_at AS reviewedAt, reviewer_comments AS reviewerComments,
+            (SELECT u.name FROM users u WHERE u.id = student_interventions.reviewed_by) AS reviewedByName
      FROM student_interventions WHERE student_id = ? ORDER BY intervention_date DESC, created_at DESC, id DESC`,
     [studentId]
   );
-  return { student, interventions };
+  // Recurrence: currently absent/lates occurrences on events after each intervention date.
+  const currentIssues = await recurrenceForStudent(studentId, user);
+  const enriched = interventions.map((i) => {
+    const recurred = currentIssues.filter((x) => String(x.eventDate || '') > String(i.interventionDate || ''));
+    return {
+      ...i,
+      followUpDone: Number(i.followUpDone) ? 1 : 0,
+      recurredCount: recurred.length,
+      recurred: recurred.slice(0, 5),
+      // Hint, not an automatic status change.
+      suggestedOutcome: recurred.length && i.outcome === 'passed_after_intervention' ? 'not_worked' : i.outcome,
+    };
+  });
+  return {
+    student,
+    interventions: enriched,
+    outcomes: INTERVENTION_OUTCOMES,
+    outcomeLabels: OUTCOME_LABELS,
+    reviewStatuses: REVIEW_STATUSES,
+    reviewStatusLabels: REVIEW_STATUS_LABELS,
+  };
 }
 
-export async function createIntervention({ studentId, interventionDate, causeCategory, causeDetails, actionTaken, status, flaggedTriggers }, user) {
+function normalizeDateOrNull(value) {
+  const s = String(value || '').trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
+export async function createIntervention({ studentId, interventionDate, causeCategory, causeDetails, actionTaken, status, flaggedTriggers, outcome, followUpDate, followUpDone, followUpNotes }, user) {
   const student = await getScopedStudentBasic(studentId, user);
   if (!student) return { error: 'Student not found', status: 404 };
   const action = String(actionTaken || '').trim();
@@ -267,6 +328,8 @@ export async function createIntervention({ studentId, interventionDate, causeCat
   const date = String(interventionDate || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
   const category = CAUSE_CATEGORIES.includes(String(causeCategory || '').trim()) ? String(causeCategory).trim() : (String(causeCategory || '').trim() || null);
   const details = String(causeDetails || '').trim() || null;
+  const outcomeValue = INTERVENTION_OUTCOMES.includes(String(outcome || '').trim()) ? String(outcome).trim() : 'pending';
+  const followUpDateValue = normalizeDateOrNull(followUpDate);
 
   // Compute flags for context/summary
   let flags = { triggers: [], totals: {} };
@@ -290,14 +353,18 @@ export async function createIntervention({ studentId, interventionDate, causeCat
   });
 
   const info = await run(
-    `INSERT INTO student_interventions (student_id, intervention_date, flagged_triggers, cause_category, cause_details, action_taken, summary, status, created_by, created_by_name)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [student.id, date, triggersText || null, category, details, action, summary, String(status || 'recorded'), user?.id || null, recordedBy]
+    `INSERT INTO student_interventions (student_id, intervention_date, flagged_triggers, cause_category, cause_details, action_taken, summary, status, created_by, created_by_name, outcome, follow_up_date, follow_up_done, follow_up_notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [student.id, date, triggersText || null, category, details, action, summary, String(status || 'recorded'), user?.id || null, recordedBy,
+     outcomeValue, followUpDateValue, followUpDone ? 1 : 0, String(followUpNotes || '').trim() || null]
   );
   const row = await get(
     `SELECT id, student_id AS studentId, intervention_date AS interventionDate, flagged_triggers AS flaggedTriggers,
             cause_category AS causeCategory, cause_details AS causeDetails, action_taken AS actionTaken,
-            summary, status, created_by AS createdBy, created_by_name AS createdByName, created_at AS createdAt, updated_at AS updatedAt
+            summary, status, created_by AS createdBy, created_by_name AS createdByName, created_at AS createdAt, updated_at AS updatedAt,
+            outcome, follow_up_date AS followUpDate, COALESCE(follow_up_done, 0) AS followUpDone, follow_up_notes AS followUpNotes,
+            COALESCE(review_status, 'not_requested') AS reviewStatus, reviewed_by AS reviewedBy, reviewed_at AS reviewedAt, reviewer_comments AS reviewerComments,
+            (SELECT u.name FROM users u WHERE u.id = student_interventions.reviewed_by) AS reviewedByName
      FROM student_interventions WHERE id = ?`,
     [info.lastInsertRowid]
   );
@@ -563,8 +630,8 @@ export async function adjustStudentAttendance({
       + `absent ${totalsBefore.absent}→${totalsAfter.absent}, late ${totalsBefore.late}→${totalsAfter.late}. `
       + `Recorded by: ${recordedBy}.`;
     const info = await run(
-      `INSERT INTO student_interventions (student_id, intervention_date, flagged_triggers, cause_category, cause_details, action_taken, summary, status, created_by, created_by_name)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?)`,
+      `INSERT INTO student_interventions (student_id, intervention_date, flagged_triggers, cause_category, cause_details, action_taken, summary, status, created_by, created_by_name, outcome)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'recorded', ?, ?, 'passed_after_intervention')`,
       [student.id, interventionDate, flaggedTriggers, null, noteProvided && noteText ? noteText : null, actionTaken, summary, user?.id || null, recordedBy]
     );
     adjustmentInterventionId = Number(info.lastInsertRowid);
@@ -610,6 +677,9 @@ export async function buildInterventionsReport({
   search = '',
   programId = null,
   source = '',
+  outcome = '',
+  reviewStatus = '',
+  dueFollowUp = false,
 } = {}) {
   const scope = studentScopeFilter(user, { studentAlias: 's', programAlias: 'p_scope' });
   const where = [];
@@ -633,6 +703,15 @@ export async function buildInterventionsReport({
     args.push(like, like, like, like, like, like, like, like);
   }
   if (programId && Number.isInteger(Number(programId)) && Number(programId) > 0) { where.push('s.program_id = ?'); args.push(Number(programId)); }
+  const outcomeFilter = String(outcome || '').trim();
+  if (outcomeFilter) { where.push("COALESCE(i.outcome, 'pending') = ?"); args.push(outcomeFilter); }
+  const reviewFilter = String(reviewStatus || '').trim();
+  if (reviewFilter) { where.push("COALESCE(i.review_status, 'not_requested') = ?"); args.push(reviewFilter); }
+  if (dueFollowUp) {
+    const today = todayInTz();
+    where.push('i.follow_up_done = 0 AND i.follow_up_date IS NOT NULL AND i.follow_up_date <= ?');
+    args.push(today);
+  }
 
   // "attendance-adjustment" source filter: only adjustment-generated records.
   const ADJUSTMENT_MARK = 'to present after intervention';
@@ -651,17 +730,24 @@ export async function buildInterventionsReport({
             i.flagged_triggers AS flaggedTriggers, i.cause_category AS causeCategory, i.cause_details AS causeDetails,
             i.action_taken AS actionTaken, i.summary, i.status,
             i.created_by AS createdBy, i.created_by_name AS createdByName, i.created_at AS createdAt, i.updated_at AS updatedAt,
+            COALESCE(i.outcome, 'pending') AS outcome, i.follow_up_date AS followUpDate,
+            COALESCE(i.follow_up_done, 0) AS followUpDone, i.follow_up_notes AS followUpNotes,
+            COALESCE(i.review_status, 'not_requested') AS reviewStatus, i.reviewed_by AS reviewedBy,
+            i.reviewed_at AS reviewedAt, i.reviewer_comments AS reviewerComments,
+            ru.name AS reviewedByName,
             s.student_no AS studentNo, s.first_name AS firstName, s.last_name AS lastName,
             s.course, s.year_level AS yearLevel, s.section, s.status AS studentStatus,
             s.program_id AS programId, s.department_id AS departmentId
      FROM student_interventions i
      JOIN students s ON s.id = i.student_id
+     LEFT JOIN users ru ON ru.id = i.reviewed_by
      ${scope.join}
      ${scopeWhere}
      ORDER BY i.intervention_date DESC, i.created_at DESC, i.id DESC`,
     [...args, ...scope.params]
   )).map((r) => ({
     ...r,
+    followUpDone: Number(r.followUpDone) ? 1 : 0,
     name: studentName(r),
     source: String(r.actionTaken || '').includes(ADJUSTMENT_MARK) ? 'attendance-adjustment' : 'recorded',
   }));
@@ -672,18 +758,31 @@ export async function buildInterventionsReport({
   const byCauseCategory = {};
   const byStatus = {};
   const bySource = { recorded: 0, 'attendance-adjustment': 0 };
+  const byOutcome = {};
+  const byReviewStatus = {};
+  let followUpDue = 0;
+  let followUpPending = 0;
+  const todayStr = todayInTz();
   for (const i of interventions) {
     const catKey = i.causeCategory || 'Unspecified';
     byCauseCategory[catKey] = (byCauseCategory[catKey] || 0) + 1;
     const st = i.status || 'recorded';
     byStatus[st] = (byStatus[st] || 0) + 1;
     bySource[i.source] = (bySource[i.source] || 0) + 1;
+    const oc = i.outcome || 'pending';
+    byOutcome[oc] = (byOutcome[oc] || 0) + 1;
+    const rs = i.reviewStatus || 'not_requested';
+    byReviewStatus[rs] = (byReviewStatus[rs] || 0) + 1;
+    if (!i.followUpDone && i.followUpDate) {
+      followUpPending += 1;
+      if (i.followUpDate <= todayStr) followUpDue += 1;
+    }
   }
   const dates = interventions.map((i) => i.interventionDate).filter(Boolean).sort();
 
   return {
     generatedAt: new Date().toISOString(),
-    filters: { from: fromDate || null, to: toDate || null, studentId: studentId || null, createdBy: createdBy || null, causeCategory: cat || null, search: q || null, programId: programId || null, source: source || null },
+    filters: { from: fromDate || null, to: toDate || null, studentId: studentId || null, createdBy: createdBy || null, causeCategory: cat || null, search: q || null, programId: programId || null, source: source || null, outcome: outcomeFilter || null, reviewStatus: reviewFilter || null, dueFollowUp: !!dueFollowUp },
     summary: {
       totalInterventions: interventions.length,
       distinctStudents,
@@ -693,8 +792,200 @@ export async function buildInterventionsReport({
       byCauseCategory,
       byStatus,
       bySource,
+      byOutcome,
+      byReviewStatus,
+      followUpDue,
+      followUpPending,
     },
     interventions,
     causeCategories: CAUSE_CATEGORIES,
+    outcomes: INTERVENTION_OUTCOMES,
+    outcomeLabels: OUTCOME_LABELS,
+    reviewStatuses: REVIEW_STATUSES,
+    reviewStatusLabels: REVIEW_STATUS_LABELS,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Intervention outcome + follow-up + supervisor review
+// ---------------------------------------------------------------------------
+
+async function getScopedIntervention(interventionId, user) {
+  const id = Number(interventionId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const intervention = await get('SELECT * FROM student_interventions WHERE id = ?', [id]);
+  if (!intervention) return null;
+  const student = await getScopedStudentBasic(intervention.student_id, user);
+  if (!student) return null;
+  return { intervention, student };
+}
+
+async function reloadIntervention(id) {
+  return get(
+    `SELECT id, student_id AS studentId, intervention_date AS interventionDate, flagged_triggers AS flaggedTriggers,
+            cause_category AS causeCategory, cause_details AS causeDetails, action_taken AS actionTaken,
+            summary, status, created_by AS createdBy, created_by_name AS createdByName, created_at AS createdAt, updated_at AS updatedAt,
+            outcome, follow_up_date AS followUpDate, COALESCE(follow_up_done, 0) AS followUpDone, follow_up_notes AS followUpNotes,
+            COALESCE(review_status, 'not_requested') AS reviewStatus, reviewed_by AS reviewedBy, reviewed_at AS reviewedAt, reviewer_comments AS reviewerComments,
+            (SELECT u.name FROM users u WHERE u.id = student_interventions.reviewed_by) AS reviewedByName
+     FROM student_interventions WHERE id = ?`,
+    [id]
+  );
+}
+
+// Convert a scan of currently absent/lates occurrences into per-intervention recurrence.
+async function recurrenceForStudent(studentId, user) {
+  try {
+    const scan = await scanStudentAttendanceIssues(studentId, user);
+    return scan?.issues || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function listStudentInterventionsWithOutcome(studentId, { user = null } = {}) {
+  return listInterventions(studentId, { user });
+}
+
+export async function updateInterventionOutcome(interventionId, { outcome, followUpDate, followUpDone, followUpNotes } = {}, user = null) {
+  const scoped = await getScopedIntervention(interventionId, user);
+  if (!scoped) return { error: 'Intervention not found', status: 404 };
+  const { intervention, student } = scoped;
+
+  let nextOutcome = String(outcome || '').trim();
+  if (!nextOutcome) nextOutcome = intervention.outcome || 'pending';
+  if (!INTERVENTION_OUTCOMES.includes(nextOutcome)) {
+    return { error: `Outcome must be one of: ${INTERVENTION_OUTCOMES.join(', ')}`, status: 400 };
+  }
+  const nextFollowUpDate = followUpDate === undefined ? (intervention.follow_up_date || null) : normalizeDateOrNull(followUpDate);
+  if (followUpDate && !nextFollowUpDate) return { error: 'Follow-up date must be a valid YYYY-MM-DD date', status: 400 };
+  const nextDone = followUpDone === undefined ? (Number(intervention.follow_up_done) ? 1 : 0) : (followUpDone ? 1 : 0);
+  const nextNotes = followUpNotes === undefined ? (intervention.follow_up_notes || null) : (String(followUpNotes || '').trim() || null);
+
+  await run(
+    `UPDATE student_interventions
+        SET outcome = ?, follow_up_date = ?, follow_up_done = ?, follow_up_notes = ?, updated_at = datetime('now')
+      WHERE id = ?`,
+    [nextOutcome, nextFollowUpDate, nextDone, nextNotes, intervention.id]
+  );
+
+  await logAudit({
+    user,
+    action: 'intervention.outcome',
+    entity: 'student',
+    entityId: String(intervention.student_id),
+    detail: `${studentName(student)} · intervention ${intervention.id} · outcome ${intervention.outcome || 'pending'}→${nextOutcome}`
+      + `${nextFollowUpDate ? ` · follow-up ${nextFollowUpDate}` : ''}${nextDone ? ' · follow-up done' : ''}`,
+  });
+  return { intervention: await reloadIntervention(intervention.id) };
+}
+
+export async function requestInterventionReview(interventionId, user = null) {
+  const scoped = await getScopedIntervention(interventionId, user);
+  if (!scoped) return { error: 'Intervention not found', status: 404 };
+  const { intervention, student } = scoped;
+  if (intervention.review_status === 'pending') return { intervention: await reloadIntervention(intervention.id) };
+  await run(
+    `UPDATE student_interventions
+        SET review_status = 'pending', reviewed_by = NULL, reviewed_at = NULL, updated_at = datetime('now')
+      WHERE id = ?`,
+    [intervention.id]
+  );
+  await logAudit({
+    user,
+    action: 'intervention.review_requested',
+    entity: 'student',
+    entityId: String(intervention.student_id),
+    detail: `${studentName(student)} · intervention ${intervention.id} · sent for review`,
+  });
+  return { intervention: await reloadIntervention(intervention.id) };
+}
+
+export async function reviewIntervention(interventionId, { reviewStatus, reviewerComments } = {}, user = null) {
+  const scoped = await getScopedIntervention(interventionId, user);
+  if (!scoped) return { error: 'Intervention not found', status: 404 };
+  const { intervention, student } = scoped;
+  const decision = String(reviewStatus || '').trim();
+  if (!['approved', 'changes_requested'].includes(decision)) {
+    return { error: 'Review status must be approved or changes_requested', status: 400 };
+  }
+  const comments = String(reviewerComments || '').trim() || null;
+  if (decision === 'changes_requested' && !comments) return { error: 'Reviewer comments are required when requesting changes', status: 400 };
+
+  await run(
+    `UPDATE student_interventions
+        SET review_status = ?, reviewed_by = ?, reviewed_at = datetime('now'), reviewer_comments = ?, updated_at = datetime('now')
+      WHERE id = ?`,
+    [decision, user?.id || null, comments, intervention.id]
+  );
+  await logAudit({
+    user,
+    action: 'intervention.review',
+    entity: 'student',
+    entityId: String(intervention.student_id),
+    detail: `${studentName(student)} · intervention ${intervention.id} · ${decision}${comments ? ` · ${comments}` : ''}`,
+  });
+  return { intervention: await reloadIntervention(intervention.id) };
+}
+
+export async function listDueFollowUps({ user = null, limit = 50, includeRecurred = false } = {}) {
+  const scope = studentScopeFilter(user, { studentAlias: 's', programAlias: 'p_scope' });
+  const today = todayInTz();
+  const lim = Math.min(500, Math.max(1, Number(limit) || 50));
+
+  const dueRows = await all(
+    `SELECT i.id, i.student_id AS studentId, i.intervention_date AS interventionDate, i.outcome,
+            i.follow_up_date AS followUpDate, i.action_taken AS actionTaken, i.cause_category AS causeCategory,
+            i.created_by_name AS createdByName,
+            s.student_no AS studentNo, s.first_name AS firstName, s.last_name AS lastName, s.course,
+            s.program_id AS programId, s.department_id AS departmentId
+     FROM student_interventions i
+     JOIN students s ON s.id = i.student_id
+     ${scope.join}
+     WHERE i.follow_up_done = 0 AND i.follow_up_date IS NOT NULL AND i.follow_up_date <= ? ${scope.where}
+     ORDER BY i.follow_up_date ASC, i.id ASC
+     LIMIT ?`,
+    [today, ...scope.params, lim]
+  );
+
+  const items = dueRows.map((r) => ({
+    ...r,
+    name: studentName(r),
+    kind: 'follow_up_due',
+    reason: `Follow-up due ${r.followUpDate}`,
+  }));
+
+  if (includeRecurred) {
+    // Recurred: previously passed/converted students with NEW absences/lates after the intervention date.
+    const scope2 = studentScopeFilter(user, { studentAlias: 's', programAlias: 'p_scope' });
+    const candidates = await all(
+      `SELECT i.id, i.student_id AS studentId, i.intervention_date AS interventionDate, i.outcome,
+              i.action_taken AS actionTaken, i.cause_category AS causeCategory, i.created_by_name AS createdByName,
+              s.student_no AS studentNo, s.first_name AS firstName, s.last_name AS lastName, s.course,
+              s.program_id AS programId, s.department_id AS departmentId
+       FROM student_interventions i
+       JOIN students s ON s.id = i.student_id
+       ${scope2.join}
+       WHERE i.outcome = 'passed_after_intervention' ${scope2.where}
+       ORDER BY i.intervention_date DESC, i.id DESC
+       LIMIT 200`,
+      scope2.params
+    );
+    for (const c of candidates) {
+      if (items.some((x) => x.id === c.id)) continue;
+      const scan = await scanStudentAttendanceIssues(c.studentId, user);
+      const recurred = (scan?.issues || []).filter((i) => String(i.eventDate || '') > String(c.interventionDate || ''));
+      if (recurred.length) {
+        items.push({
+          ...c,
+          name: studentName(c),
+          kind: 'recurred',
+          recurredCount: recurred.length,
+          recurred: recurred.slice(0, 5),
+          reason: `${recurred.length} new absence/lates after intervention`,
+        });
+      }
+    }
+  }
+  return { today, items };
 }

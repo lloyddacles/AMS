@@ -309,7 +309,15 @@ const SCHEMA = `
     created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     created_by_name TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    outcome TEXT NOT NULL DEFAULT 'pending',
+    follow_up_date TEXT,
+    follow_up_done INTEGER NOT NULL DEFAULT 0,
+    follow_up_notes TEXT,
+    review_status TEXT NOT NULL DEFAULT 'not_requested',
+    reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    reviewed_at TEXT,
+    reviewer_comments TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_interventions_student ON student_interventions(student_id, created_at);
 
@@ -460,6 +468,14 @@ async function doInit() {
   await ensureColumn('users', 'department_id', 'department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL');
   await ensureColumn('users', 'program_id', 'program_id INTEGER REFERENCES programs(id) ON DELETE SET NULL');
   await ensureColumn('notifications', 'data', 'data TEXT');
+  await ensureColumn('student_interventions', 'outcome', "outcome TEXT NOT NULL DEFAULT 'pending'");
+  await ensureColumn('student_interventions', 'follow_up_date', 'follow_up_date TEXT');
+  await ensureColumn('student_interventions', 'follow_up_done', 'follow_up_done INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('student_interventions', 'follow_up_notes', 'follow_up_notes TEXT');
+  await ensureColumn('student_interventions', 'review_status', "review_status TEXT NOT NULL DEFAULT 'not_requested'");
+  await ensureColumn('student_interventions', 'reviewed_by', 'reviewed_by INTEGER');
+  await ensureColumn('student_interventions', 'reviewed_at', 'reviewed_at TEXT');
+  await ensureColumn('student_interventions', 'reviewer_comments', 'reviewer_comments TEXT');
   await ensureColumn('events', 'term_id', 'term_id INTEGER');
   await ensureColumn('events', 'schedule_id', 'schedule_id INTEGER');
   await ensureColumn('events', 'series_id', 'series_id INTEGER');
@@ -489,6 +505,7 @@ async function doInit() {
     CREATE INDEX IF NOT EXISTS idx_notifications_department ON notifications(department_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_program ON notifications(program_id);
     CREATE INDEX IF NOT EXISTS idx_interventions_student ON student_interventions(student_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_interventions_follow_up ON student_interventions(follow_up_date);
     CREATE INDEX IF NOT EXISTS idx_students_program ON students(program_id);
     CREATE INDEX IF NOT EXISTS idx_students_department ON students(department_id);
     CREATE INDEX IF NOT EXISTS idx_users_department ON users(department_id);

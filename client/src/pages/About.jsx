@@ -22,7 +22,7 @@ const FEATURES = [
   },
   {
     title: 'Interventions & Follow-up',
-    text: 'Flag students for excessive or consecutive absences/tardiness, record interventions as proof, identify possible causes, and support follow-up for student care. If a student complies by submitting activities or an intervention works, reduce absences/lates and convert them to present with a special remark like "Passed after intervention".',
+    text: 'Flag students for excessive or consecutive absences/tardiness, record interventions as proof, identify possible causes, and support follow-up for student care. If a student complies by submitting activities or an intervention works, reduce absences/lates and convert them to present with a special remark like "Passed after intervention". Track outcomes (Passed after intervention / activities submitted / did not work / referred), schedule + mark follow-ups, detect recurrence, get a due-for-follow-up queue, send for supervisor review, and generate an interventions-only PDF summary report for review.',
   },
   {
     title: 'AI-assisted Documentation',

@@ -4,6 +4,7 @@ import { buildOverview, buildAtRisk, buildCompliance } from './reports.js';
 import { buildRiskModel } from './risk.js';
 import { exclusionsByEvent } from './roster.js';
 import { eventScopeFilter, studentScopeFilter } from './academic.js';
+import { listDueFollowUps } from './interventions.js';
 
 function nameOf(s) {
   return `${s.lastName || ''}, ${s.firstName || ''}`.replace(/^,\s*/, '').trim() || s.studentNo || 'Student';
@@ -269,6 +270,30 @@ export async function buildDailyBriefing({ user = null } = {}) {
   else if (openEvents > 0) focus.push(`${openEvents} event${openEvents === 1 ? ' is' : 's are'} open now. Monitor live check-ins and be ready to assist late arrivals.`);
   else if (upcomingEvents > 0) focus.push(`${upcomingEvents} upcoming event${upcomingEvents === 1 ? '' : 's'} today. Prepare attendance materials and consider reminders for likely absentees.`);
   else focus.push('Today’s events are closed. Review outcomes and follow up with absent or late students.');
+
+  // Recorded-intervention follow-ups that are due (and recurrence after a passed intervention).
+  try {
+    const dueFollowUps = await listDueFollowUps({ user, limit: 8, includeRecurred: true });
+    for (const f of dueFollowUps.items || []) {
+      const recurred = f.kind === 'recurred';
+      upsert({
+        studentId: f.studentId,
+        name: f.name || 'Student',
+        studentNo: f.studentNo || '',
+        course: f.course || '',
+        rate: 0,
+        risk: recurred ? 60 : 45,
+        riskLevel: recurred ? 'high' : 'moderate',
+        priority: recurred ? 'High' : 'Medium',
+        title: recurred ? 'Recurred after passed intervention' : 'Intervention follow-up due',
+        action: recurred
+          ? 'Re-check: student has new absences/lates after a passed intervention; reassess and record next steps.'
+          : 'Complete scheduled follow-up on a recorded intervention.',
+        reasons: [f.reason || 'Follow-up due'],
+        confidence: 'Medium',
+      });
+    }
+  } catch { /* follow-up enrichment best-effort */ }
 
   if (interventionQueue.length) {
     const high = interventionQueue.filter((i) => i.priority === 'High').length;
